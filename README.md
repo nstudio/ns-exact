@@ -19,8 +19,10 @@ What this does not change, so Exact's guarantees hold:
   Exact's hardening breaks NativeScript (`spike/build.sh` shows both).
 - **The same trust as Swift.** A TypeScript module sits where a Swift module sits and has the same reach. It
   enforces its own grants, as a Swift module does.
-- **No code over the air.** Exact's signed updates carry plans and assets, not modules. TypeScript modules must
-  stay out of them; this is a rule to enforce, not yet enforced.
+- **No code over the air.** Exact's signed updates carry plans and assets, not modules, and a production build
+  takes no development code: a development module linked into an Exact build stamped `release` or `archive` runs
+  only the bytecode built into it (no reloads, no `NSX_DEV_PATH`, no `nsx_eval`), and `nsx.mjs build` refuses a
+  development module under `EXACT_UPDATE_TRUST=production`.
 - **No patches to Exact.** It links through Exact's existing `modules/apple/*.xcframework` support. NativeScript
   takes two small patches (`patches/`).
 
@@ -119,12 +121,31 @@ bun ../../scripts/nsx.mjs js .            # after an edit to native.ts: checked 
 
 `docs/native-in-typescript.md` is the recipe an agent reads. `docs/next-steps.md` is what is left.
 
+## On a Mac without this checkout
+
+ns-edge's Exact host is a prebuilt development app whose `app.contract`, `app.ts` and `native.ts` are edited
+elsewhere: a sidecar compiles them on the Mac and the app reloads what it writes.
+
+- **The kit.** `bun scripts/kit.mjs` packs what the sidecar compiles with: Exact's `exact-js-bake` and what it reads
+  at run time (Exact's bake scripts, TypeScript 7, Rolldown), Hermes's compiler, Bun, and `nsx.mjs`'s `js` step,
+  with their licences, in about 50 MB. `kit.json` names its files and the environment to run them with. Before it
+  finishes, `kit.mjs` unpacks the kit elsewhere and bakes `apps/nsmac` with it.
+- **The fixed path.** `exact-js-bake` reads its scripts, `node_modules` and `hermesc` at the absolute paths it was
+  compiled with. So, with no patch to Exact, `kit.mjs` compiles it from a copy of Exact at
+  `/private/tmp/ns-edge-exact-kit-<id>`, and whoever unpacks the kit makes that path a symlink to it. `<id>` is a
+  digest of the Exact commit, the Hermes bundle, Bun's version and these scripts, so two kits never share it.
+- **The app's side.** A development build takes `NSX_DEV_PATH=<file>` in place of the path built into it, and
+  `nsx.mjs js <app> --out <file>` writes the bytecode there, as a new file renamed over the old.
+  `nsx_eval` (`bridge/nsx.h`) runs Hermes bytecode in the module's VM, for an agent's `runOnDevice`. Both work in
+  development builds only.
+
 ## Layout
 
 | Path | What |
 |---|---|
 | `bridge/` | The C seam (`nsx.mm`), the JavaScript runtime (`runtime.ts`), and the Swift adapters for an app module and a package |
 | `scripts/nsx.mjs` | `check`, `js`, `build`, `package` |
+| `scripts/kit.mjs` | The toolchain kit for a Mac without this checkout; `scripts/kit-licenses/` holds the licence texts no shipped file carries |
 | `scripts/sessions-ios.mjs` | Two sessions of `apps/nslab` in Exact's sample host: apart, then one destroyed under the other |
 | `packages/local-search` | A package implemented in TypeScript |
 | `packages/haptic-pattern` | A custom CoreHaptics pattern, which no Exact package plays; `apps/nslab` uses it |

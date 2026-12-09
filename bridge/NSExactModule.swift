@@ -61,6 +61,11 @@ final class NSExactModule: ExactModule {
             write("NativeScript module failed to start: \(startError ?? "")")
         }
         watchDevelopmentBytecode()
+        // Another Swift file in modules/apple may declare `@objc(NSXCompanion)` with a class method
+        // `moduleStarted:`, which runs once per session with this module: an app's own launch hook.
+        if let companion = NSClassFromString("NSXCompanion") {
+            _ = (companion as AnyObject).perform(NSSelectorFromString("moduleStarted:"), with: self)
+        }
     }
 
     private static func from(_ ctx: UnsafeMutableRawPointer?) -> NSExactModule {
