@@ -4,15 +4,16 @@
 //   bun scripts/nsx.mjs check <app dir> [--json]   type-check them against the SDK; build and js run it first
 //   bun scripts/nsx.mjs build <app dir>            everything, including NSExact.xcframework
 //   bun scripts/nsx.mjs js <app dir>               only the bytecode a running development app reloads
+//   bun scripts/nsx.mjs js <app dir> --out <file>  the same, written to <file> (an app launched with NSX_DEV_PATH=<file> reloads it)
 //   bun scripts/nsx.mjs js <app dir> --watch       rebuild it on each edit, for a simulator or the Mac
 //   bun scripts/nsx.mjs js <app dir> --target ios --serve [--port N]   serve it to a phone, rebuilt on each edit
 //   bun scripts/nsx.mjs package <package dir>      write the package's Swift adapter, apple/NSExactPackage.swift
 // Each app verb takes --target ios-sim|ios|macos (default ios-sim; ios is a device); build and js take --no-check.
 // A module is modules/apple/native.ts, or native.ios.ts and native.macos.ts, each importing shared files.
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
-import { homedir, networkInterfaces } from 'node:os';
+import { homedir, networkInterfaces, tmpdir } from 'node:os';
 import { basename, dirname, relative, resolve } from 'node:path';
 
 const root = resolve(import.meta.dir, '..');
@@ -33,6 +34,15 @@ if (verb === 'package') {
 }
 const targetName = rest[rest.indexOf('--target') + 1] && rest.includes('--target') ? rest[rest.indexOf('--target') + 1] : 'ios-sim';
 const dev = !rest.includes('--release');
+const option = (name) => rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined;
+const outFile = option('--out') && resolve(option('--out'));
+if (outFile && verb !== 'js') throw new Error('--out is for js');
+if (outFile && (rest.includes('--watch') || rest.includes('--serve'))) throw new Error('--out writes one file once: not with --watch or --serve');
+// A development slice reloads bytecode from outside the app; Exact's production trust ships none.
+if (verb === 'build' && dev && process.env.EXACT_UPDATE_TRUST === 'production') {
+  console.error('EXACT_UPDATE_TRUST=production builds a production app, which carries no development code: pass --release');
+  process.exit(1);
+}
 
 const targets = {
   'ios-sim': { sdk: 'iphonesimulator', triple: 'arm64-apple-ios17.0-simulator', hermes: 'aarch64-apple-ios-sim', libffi: 'iphonesimulator-universal', id: 'ios-arm64-simulator', platform: 'ios', variant: 'simulator' },
@@ -56,17 +66,21 @@ const tool = (path) => {
 const newest = (files) => Math.max(...files.map((f) => statSync(f).mtimeMs));
 
 // The module's headers and bytecode must be the Hermes the host links, so the bundle is found
-// exactly as hermes-lean-sys finds it: its pin table, its overrides, its cache.
-const hermesSupport = resolve(root, 'vendor/exact/vendor/ibex/crates/hermes-lean-sys/build_support.rs');
-const hermesTag = readFileSync(hermesSupport, 'utf8').match(/RELEASE_TAG: &str = "([^"]+)"/)?.[1];
-const hermesPins = Object.fromEntries([...readFileSync(hermesSupport, 'utf8').matchAll(/target: "([^"]+)",\s*asset: "[^"]+",\s*sha256: "([0-9a-f]{64})"/g)].map((m) => [m[1], m[2]]));
-if (!hermesTag || !hermesPins['aarch64-apple-darwin']) throw new Error(`cannot read Exact's Hermes pins from ${relative(root, hermesSupport)}`);
+// exactly as hermes-lean-sys finds it: its overrides, else its pin table and its cache.
 const hermesFor = (triple) => {
   const override = process.env[`HERMES_LEAN_SYS_DIR_${triple.replace(/[-.]/g, '_')}`] || process.env.HERMES_LEAN_SYS_DIR;
-  if (!override && !hermesPins[triple]) throw new Error(`Exact pins no Hermes for ${triple}`);
-  const dir = override ? resolve(override) : resolve(process.env.CARGO_HOME || resolve(homedir(), '.cargo'), 'hermes-lean-sys', hermesTag, hermesPins[triple]);
+  let dir = override && resolve(override);
+  if (!dir) {
+    const support = resolve(root, 'vendor/exact/vendor/ibex/crates/hermes-lean-sys/build_support.rs');
+    const text = readFileSync(support, 'utf8');
+    const tag = text.match(/RELEASE_TAG: &str = "([^"]+)"/)?.[1];
+    const pin = [...text.matchAll(/target: "([^"]+)",\s*asset: "[^"]+",\s*sha256: "([0-9a-f]{64})"/g)].find((m) => m[1] === triple)?.[2];
+    if (!tag) throw new Error(`cannot read Exact's Hermes pins from ${relative(root, support)}`);
+    if (!pin) throw new Error(`Exact pins no Hermes for ${triple}`);
+    dir = resolve(process.env.CARGO_HOME || resolve(homedir(), '.cargo'), 'hermes-lean-sys', tag, pin);
+  }
   const receipt = resolve(dir, 'hermes-input-receipt.json');
-  if (!existsSync(receipt)) throw new Error(`no Hermes ${hermesTag} for ${triple} at ${dir}; build any Exact app for it, or run bun scripts/exact.mjs setup in vendor/exact`);
+  if (!existsSync(receipt)) throw new Error(`no Hermes for ${triple} at ${dir}; build any Exact app for it, or run bun scripts/exact.mjs setup in vendor/exact`);
   return { dir, receipt: readJson(receipt) };
 };
 const hostHermes = hermesFor(process.arch === 'arm64' ? 'aarch64-apple-darwin' : 'x86_64-apple-darwin');
@@ -78,8 +92,10 @@ for (const key of ['upstream.sourceCommit', 'bytecode.version']) {
 const hermes = targetHermes.dir;
 const hermesc = resolve(hostHermes.dir, hostHermes.receipt.compiler?.binary ?? 'bin/hermesc');
 
-const gen = resolve(app, '.nsx', targetName);
-mkdirSync(gen, { recursive: true });
+// With --out nothing is written into the app: its intermediates go to a directory removed on exit.
+const gen = outFile ? mkdtempSync(resolve(tmpdir(), 'nsx-js-')) : resolve(app, '.nsx', targetName);
+if (outFile) process.on('exit', () => rmSync(gen, { recursive: true, force: true }));
+mkdirSync(outFile ? dirname(outFile) : gen, { recursive: true });
 // The app's own module, then each NativeScript package the app uses: Exact's own reading of
 // which package implementations an app links, narrowed to those served by NSExactPackage.swift.
 // A module's file for one platform is `native.<platform>.ts` where it has one, else `native.ts`; its
@@ -256,10 +272,15 @@ async function buildJs() {
   if (!built.success) { for (const log of built.logs) console.error(String(log)); throw new Error('bundle failed'); }
   const js = resolve(gen, 'native.bundle.js');
   writeFileSync(js, await built.outputs[0].text());
-  const hbc = resolve(gen, 'native.hbc');
-  const staging = `${hbc}.tmp`;
-  compileBytecode(js, staging);
-  run('mv', ['-f', staging, hbc]);
+  const hbc = outFile ?? resolve(gen, 'native.hbc');
+  // A new file renamed over the old one, so a running app never reads half of it.
+  const staging = `${hbc}.${process.pid}.tmp`;
+  try {
+    compileBytecode(js, staging);
+    renameSync(staging, hbc);
+  } finally {
+    rmSync(staging, { force: true });
+  }
   return { js, hbc };
 }
 
@@ -323,7 +344,7 @@ if (verb === 'js' && (serving || rest.includes('--watch'))) {
   await new Promise(() => {});
 }
 if (verb === 'js') {
-  console.log(`${modules.map((m) => m.name).join(', ')} -> ${basename(hbc)} in ${Math.round(performance.now() - started)} ms (a running development app reloads it)`);
+  console.log(`${modules.map((m) => m.name).join(', ')} -> ${outFile ?? basename(hbc)} in ${Math.round(performance.now() - started)} ms (a running development app reloads it)`);
   process.exit(0);
 }
 

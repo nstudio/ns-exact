@@ -75,7 +75,21 @@ void nsx_fire_after(uint64_t client, uint64_t token);
 // Re-evaluates the development bytecode when it changed on disk, or when a phone build's
 // development server sent newer signed bytecode; 1 when it did.
 int nsx_reload_if_changed(void);
+// Where a development build reads its bytecode: the path built in, or NSX_DEV_PATH when set (not on a
+// phone, whose build fetches it from a URL). Empty in a release build, and in a development slice
+// linked into a production Exact build (Info.plist ExactBuildKind release or archive), which runs
+// only the bytecode built into it.
 const char *nsx_dev_bytecode_path(void);
+
+// Development builds that read their bytecode from a file only; any other answers {"error":…}.
+// Runs Hermes bytecode (compile it with -emit-async-break-check, or the 100 ms budget cannot stop
+// it) in the module's VM as one turn, then drains microtasks. Answers {"value":…} with the completion
+// value as JSON.stringify gives it (undefined is null), {"error":"…"}, or {"pending":<n>} when the
+// value is a thenable that has not settled yet. Free the answer with nsx_free.
+char *nsx_eval(const uint8_t *bytecode, size_t length);
+// A pending eval's {"value":…} or {"error":"…"}, once, or null while it is pending; {"error":…}
+// for an id it does not know. Free the answer with nsx_free.
+char *nsx_eval_poll(uint64_t pending);
 
 #ifdef __cplusplus
 }
