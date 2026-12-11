@@ -1,6 +1,7 @@
-// The spike's NativeScript module: bundled with bridge/runtime.ts, compiled to Hermes bytecode, and
-// run by the stand-in library behind the package's Rust shim. Each op answers what thread it ran on,
-// so the drive can tell the source thread, the host's later thread and the library's JS thread apart.
+// The seam test's app module: bundled with bridge/runtime.ts by scripts/nsx-desktop.mjs and run by the nsx
+// library behind the generated shim. Each op answers what thread it ran on, so the drive can tell the source
+// thread, the host's later thread and the library's JS thread apart. __nsxThread and __nsxWorker come from
+// desktop/probe.cc, through Node-API.
 import { bundleStamp, defineModule } from 'nativescript-exact';
 
 declare const __nsxThread: () => number;

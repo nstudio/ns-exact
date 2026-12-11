@@ -1,4 +1,4 @@
-import { name } from '@ns-exact/linux-seam';
+import { name } from '@ns-exact/native-module';
 import type { Answer, Sources } from './app.contract.d.ts';
 
 void name;
@@ -13,6 +13,7 @@ const sources: Sources = {
     try {
       if (!native?.available) return { text: 'no native module' };
       started = true;
+      if (op === 'package') return { text: JSON.stringify(native.call({ 'nsx:package': '@ns-exact/seam-package', name: 'echo', args: { text: 'from app.ts' } })) };
       const request = { op, ms: Number(ms) };
       const answer = ['work', 'bump', 'tick'].includes(op) ? await native.later(request) : native.call(request);
       return { text: JSON.stringify(answer) };

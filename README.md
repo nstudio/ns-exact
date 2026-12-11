@@ -7,8 +7,8 @@ Exact's ~60 packages cover the common platform APIs. This reaches the rest: an a
 package, is a TypeScript file run by [NativeScript](https://nativescript.org) on a Hermes of its own: the build Exact
 pins, so one `hermesc` serves both (`docs/shared-hermes.md`).
 
-> Experimental. Runs on the iOS Simulator, an iPhone 16 Pro and macOS; Android, Windows and Linux have a path
-> (below), not yet a build. Not an official Exact or NativeScript release.
+> Experimental. Runs on the iOS Simulator, an iPhone 16 Pro and macOS; Android is in progress; Linux has its seam,
+> run headless on a Mac, and no runtime yet; Windows has a path (below). Not an official Exact or NativeScript release.
 
 ## The boundaries
 
@@ -65,23 +65,26 @@ it loads a native module?
 |---|---|---|---|---|---|
 | iOS, macOS | [`NativeScript/runtimes`](https://github.com/NativeScript/runtimes) (`ffi/objc`) | Every Objective-C API: UIKit, AppKit, MapKit, CoreHaptics, a vendor's SDK | JSI, on the module's own copy of Exact's pinned Hermes (`docs/shared-hermes.md`) | Nothing: it links through `modules/apple/*.xcframework` | Done: `apps/atlas`, `apps/nslab`, `apps/nsmac` |
 | Android | [`NativeScript/runtimes`](https://github.com/NativeScript/runtimes) (`runtime/android/jsi`, `ffi/jni/jsi`), the backend `@nativescript/react-native` runs on Android | Every Java and Kotlin API, through JNI, from metadata built per app from its release classpath, carried in its Kotlin with the classes it names, which the runtime AAR's R8 rules keep by name | JSI, as on Apple: `tns::Runtime::Attach` takes a `jsi::Runtime` the module's own Hermes makes | Nothing: the module's native library, with its Hermes, comes from Maven (a localhost repository `scripts/nsx-android.mjs` serves until it is on Maven Central) | In progress: `apps/nsdroid` |
-| Windows | [`@nativescript/windows-napi`](https://www.npmjs.com/package/@nativescript/windows-napi) ([`NativeScript/windows`](https://github.com/NativeScript/windows)) | The Windows Runtime, .NET, and any DLL's exports (`win32.bind('kernel32.dll')`) | Node-API: a native addon for any Node-API host (Node, Bun, Deno, and the `hermes.dll` React Native for Windows loads, in NativeScript/runtimes#112) | Node-API on the Hermes that runs it (below) | A path |
-| Linux | [`@nativescript/linux`](https://www.npmjs.com/package/@nativescript/linux) and `@nativescript/linux-napi` ([`triniwiz/linux-runtime`](https://github.com/triniwiz/linux-runtime)) | C libraries, from their headers: GTK 3 and 4, GLib, D-Bus, cairo, Pango, EGL, X11, libc | A V8 runtime, and the same runtime over Node-API (its `napi/`), on QuickJS, V8, JavaScriptCore or Hermes | Node-API on the Hermes that runs it (below), loaded through a package's Rust native slot (`exact.json` `native`), the one way native code reaches Exact's Linux host, which runs `app.ts` on Hermes | A path |
+| Windows | [`@nativescript/windows-napi`](https://www.npmjs.com/package/@nativescript/windows-napi) ([`NativeScript/windows`](https://github.com/NativeScript/windows)) | The Windows Runtime, .NET, and any DLL's exports (`win32.bind('kernel32.dll')`) | Node-API: a native addon for any Node-API host (Node, Bun, Deno, and the `hermes.dll` React Native for Windows loads, in NativeScript/runtimes#112) | Node-API on the Hermes that runs it (below), and a package library on Windows, which Exact links only for Apple and Linux targets today | A path |
+| Linux | [`@nativescript/linux`](https://www.npmjs.com/package/@nativescript/linux) and `@nativescript/linux-napi` ([`triniwiz/linux-runtime`](https://github.com/triniwiz/linux-runtime)) | C libraries, from their headers: GTK 3 and 4, GLib, D-Bus, cairo, Pango, EGL, X11, libc | A V8 runtime, and the same runtime over Node-API (its `napi/`), on QuickJS, V8, JavaScriptCore or Hermes | Nothing: the app's one native slot (`exact.json` `native`), the one way native code reaches Exact's Linux host, holds a generated package with NativeScript's library (below) | In progress: the seam and Node-API run in Exact's Linux host built for the Mac (`desktop/test/run.mjs`); no runtime attached yet |
 
 Windows and Linux meet at one requirement. Both runtimes bind through Node-API, and Exact's Hermes carries none
-(no `napi_*` symbol and no `js_native_api.h` in its pinned bundle, checked on macOS). Any of three ways gives it to them, in order of preference:
+(no `napi_*` symbol and no `js_native_api.h` in its pinned bundle). `hermes-napi/` gives it to them with no change
+to Hermes: Meta's Node-API implementation for Hermes, ported to the release Exact pins and linked against the
+pinned bundle's own VM, which passes upstream's 1056 unit tests (`scripts/build-hermes-napi.mjs`).
 
-- **Exact builds its Hermes with Node-API**, as `microsoft/hermes-windows` is built, which linux-runtime's Hermes
-  engine already runs on. The module's copy of that build then carries it, and both runtimes attach as they are.
-- **A Node-API shim over JSI**, carried by the module, in the style of the shims linux-runtime's `engines/` puts over
-  QuickJS, V8 and JavaScriptCore. It needs nothing from Exact; it does not exist yet.
-- **The module brings a Hermes with Node-API**, as NativeScript/runtimes#112 does on React Native for Windows: it
-  works today, as the module's own Hermes does on Apple and Android, at about 1.5 MB per app.
+On those hosts native code reaches Exact through one door, the app's native slot: the one package among its direct
+dependencies whose `exact.json` declares `native`, a Rust `NativeModule` beside a prebuilt library pinned by
+SHA-256. An app has one, so `nsx.mjs build <app> --target linux` (`scripts/nsx-desktop.mjs`) generates one package
+that carries all of NativeScript: the app's `modules/linux/native.ts` and every NativeScript package's
+`linux/native.ts` in one bytecode, a shim that routes `native.call` and `native.later` to them (a package by
+`"nsx:package": <name>`), and the library (`desktop/nsx_desktop.h`), whose VM runs on a thread of its own with a
+Node-API env over it, where a NativeScript runtime attaches (`nsx_napi_attach`).
 
 On Android, Windows and Linux, Exact paints its own pixels, so a module there reaches the platform's APIs (calls,
 laters, data, devices) rather than placing the platform's views in Exact's layout, as `modules/apple` views do. Exact
-already admits a native library per target for a package (`exact.json` `native.library`, pinned by SHA-256), which
-is where a NativeScript runtime for those hosts would ship. One TypeScript module per platform
+admits a native library per target for that package (`exact.json` `native.library`), which is where a NativeScript
+runtime for those hosts ships. One TypeScript module per platform
 (`native.android.ts`, `native.windows.ts`, `native.linux.ts`, beside `native.ios.ts` and `native.macos.ts`) then
 gives an app the same reach on every target Exact builds, with the checker, the live loop and the session's clock
 as `docs/native-in-typescript.md` describes them for Apple.
@@ -144,6 +147,9 @@ elsewhere: a sidecar compiles them on the Mac and the app reloads what it writes
 |---|---|
 | `bridge/` | The C seam (`nsx.mm`), the JavaScript runtime (`runtime.ts`), and the Swift adapters for an app module and a package |
 | `scripts/nsx.mjs` | `check`, `js`, `build`, `package` |
+| `scripts/nsx-desktop.mjs` | `build --target linux`: the generated package that carries NativeScript onto Exact's Linux host |
+| `desktop/` | The painted hosts' seam (`nsx_desktop.h`, `nsx_desktop.cc`), the shim template, and the seam test (`test/run.mjs`) |
+| `hermes-napi/` | Node-API on the Hermes Exact pins, from Meta's; `scripts/build-hermes-napi.mjs` builds and tests it |
 | `scripts/kit.mjs` | The toolchain kit for a Mac without this checkout; `scripts/kit-licenses/` holds the licence texts no shipped file carries |
 | `scripts/sessions-ios.mjs` | Two sessions of `apps/nslab` in Exact's sample host: apart, then one destroyed under the other |
 | `packages/local-search` | A package implemented in TypeScript |
@@ -158,5 +164,6 @@ elsewhere: a sidecar compiles them on the Mac and the app reloads what it writes
 
 ## License
 
-[MIT](LICENSE), except `patches/`, which modify Apache-2.0 [NativeScript runtimes](https://github.com/NativeScript/runtimes)
-sources and are [Apache-2.0](LICENSE-APACHE).
+[MIT](LICENSE), except `hermes-napi/`, Meta's and Node.js's code under their own MIT notices, and `patches/`, which
+modify Apache-2.0 [NativeScript runtimes](https://github.com/NativeScript/runtimes) sources and are
+[Apache-2.0](LICENSE-APACHE).
