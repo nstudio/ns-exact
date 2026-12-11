@@ -23,13 +23,7 @@
         "-framework",
         "CoreFoundation",
         "-Xlinker",
-        "-U",
-        "-Xlinker",
-        "__ZN6hermes2vm15NopCrashManagerD1Ev",
-        "-Xlinker",
-        "-U",
-        "-Xlinker",
-        "__ZTVN6hermes2vm15NopCrashManagerE"
+        "-dead_strip"
       ]
     }
   },

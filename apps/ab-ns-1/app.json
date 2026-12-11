@@ -29,7 +29,9 @@
         "-framework",
         "MapKit",
         "-framework",
-        "CoreLocation"
+        "CoreLocation",
+        "-Xlinker",
+        "-dead_strip"
       ],
       "minimumOS": "26.4"
     }

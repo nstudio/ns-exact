@@ -4,8 +4,8 @@
 every other Objective-C API directly, with no Swift and no native rebuild per edit.**
 
 Exact's ~60 packages cover the common platform APIs. This reaches the rest: an app's own native module, or a
-package, is a TypeScript file run by [NativeScript](https://nativescript.org) on a Hermes runtime of its own, made
-by the Hermes Exact already links (`docs/shared-hermes.md`).
+package, is a TypeScript file run by [NativeScript](https://nativescript.org) on a Hermes of its own: the build Exact
+pins, so one `hermesc` serves both (`docs/shared-hermes.md`).
 
 > Experimental. Runs on the iOS Simulator, an iPhone 16 Pro and macOS; Android, Windows and Linux have a path
 > (below), not yet a build. Not an official Exact or NativeScript release.
@@ -58,13 +58,13 @@ use searchNearby, PlaceResult from "@ns-exact/local-search"
 NativeScript's model is the same on every platform: generated metadata describes the platform's own APIs, the
 runtime binds JavaScript to them directly, and generated typings let a checker refuse a wrong name before anything
 runs. What differs is the API family and how the runtime attaches to a JavaScript engine. For Exact the question on
-each platform is the one iOS answered: can NativeScript run on the Hermes Exact already links, and can Exact load
-it where it loads a native module?
+each platform is the one iOS answered: can NativeScript run on the Hermes Exact pins, and can Exact load it where
+it loads a native module?
 
 | Platform | NativeScript runtime | What TypeScript reaches | How it binds | What Exact needs | Status |
 |---|---|---|---|---|---|
-| iOS, macOS | [`NativeScript/runtimes`](https://github.com/NativeScript/runtimes) (`ffi/objc`) | Every Objective-C API: UIKit, AppKit, MapKit, CoreHaptics, a vendor's SDK | JSI, on a runtime made by Exact's own Hermes (`docs/shared-hermes.md`) | Nothing: it links through `modules/apple/*.xcframework` | Done: `apps/atlas`, `apps/nslab`, `apps/nsmac` |
-| Android | [`NativeScript/runtimes`](https://github.com/NativeScript/runtimes) (`runtime/android/jsi`, `ffi/jni/jsi`), the backend `@nativescript/react-native` runs on Android | Every Java and Kotlin API, through JNI, from the app's metadata | JSI, as on Apple: `tns::Runtime::Attach` takes an existing `jsi::Runtime` | Two changes: hand modules its Hermes (`makeHermesRootAPI`; `libexactcanvas.so` keeps it local today), and pack a module's native library into the APK (`modules/android` is Kotlin only) | A path, measured: `docs/shared-hermes.md`, "Android, where it stands" |
+| iOS, macOS | [`NativeScript/runtimes`](https://github.com/NativeScript/runtimes) (`ffi/objc`) | Every Objective-C API: UIKit, AppKit, MapKit, CoreHaptics, a vendor's SDK | JSI, on the module's own copy of Exact's pinned Hermes (`docs/shared-hermes.md`) | Nothing: it links through `modules/apple/*.xcframework` | Done: `apps/atlas`, `apps/nslab`, `apps/nsmac` |
+| Android | [`NativeScript/runtimes`](https://github.com/NativeScript/runtimes) (`runtime/android/jsi`, `ffi/jni/jsi`), the backend `@nativescript/react-native` runs on Android | Every Java and Kotlin API, through JNI, from the app's metadata | JSI, as on Apple: `tns::Runtime::Attach` takes a `jsi::Runtime` the module's own Hermes makes | Nothing: the module's native library, with its Hermes, comes from Maven | In progress |
 | Windows | [`@nativescript/windows-napi`](https://www.npmjs.com/package/@nativescript/windows-napi) ([`NativeScript/windows`](https://github.com/NativeScript/windows)) | The Windows Runtime, .NET, and any DLL's exports (`win32.bind('kernel32.dll')`) | Node-API: a native addon for any Node-API host (Node, Bun, Deno, and the `hermes.dll` React Native for Windows loads, in NativeScript/runtimes#112) | Node-API on the Hermes that runs it (below) | A path |
 | Linux | [`@nativescript/linux`](https://www.npmjs.com/package/@nativescript/linux) and `@nativescript/linux-napi` ([`triniwiz/linux-runtime`](https://github.com/triniwiz/linux-runtime)) | C libraries, from their headers: GTK 3 and 4, GLib, D-Bus, cairo, Pango, EGL, X11, libc | A V8 runtime, and the same runtime over Node-API (its `napi/`), on QuickJS, V8, JavaScriptCore or Hermes | Node-API on the Hermes that runs it (below); Exact's Linux host does not run TypeScript yet (`reference.md`, "Limits") | A path |
 
@@ -72,12 +72,11 @@ Windows and Linux meet at one requirement. Both runtimes bind through Node-API, 
 (no `napi_*` symbol and no `js_native_api.h` in its pinned bundle, checked on macOS). Any of three ways gives it to them, in order of preference:
 
 - **Exact builds its Hermes with Node-API**, as `microsoft/hermes-windows` is built, which linux-runtime's Hermes
-  engine already runs on. One Hermes per process stays true, and both runtimes attach as they are.
+  engine already runs on. The module's copy of that build then carries it, and both runtimes attach as they are.
 - **A Node-API shim over JSI**, carried by the module, in the style of the shims linux-runtime's `engines/` puts over
-  QuickJS, V8 and JavaScriptCore. It needs nothing from Exact beyond the Hermes it already hands out on Apple; it
-  does not exist yet.
+  QuickJS, V8 and JavaScriptCore. It needs nothing from Exact; it does not exist yet.
 - **The module brings a Hermes with Node-API**, as NativeScript/runtimes#112 does on React Native for Windows: it
-  works today, at the cost of a second engine in the process (about 1.9 MB on iOS, before it was removed there).
+  works today, as the module's own Hermes does on Apple and Android, at about 1.5 MB per app.
 
 On Android, Windows and Linux, Exact paints its own pixels, so a module there reaches the platform's APIs (calls,
 laters, data, devices) rather than placing the platform's views in Exact's layout, as `modules/apple` views do. Exact
