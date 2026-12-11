@@ -1,0 +1,2 @@
+test "NativeScript waits for the tap"
+  expect text "idle" == "NativeScript has not started"

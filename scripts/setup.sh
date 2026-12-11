@@ -36,6 +36,38 @@ if [ ! -d $ROOT/vendor/ns-runtimes/.git ]; then
 fi
 git -C $ROOT/vendor/ns-runtimes sparse-checkout add /metadata-generator/
 
+# Android: the runtime's JSI and JNI sources, its Java half, the metadata generator and the ts_helpers asset, which
+# android/ builds into org.nativescript.exact:runtime. Each patch is applied once: a reverse check that passes means
+# it is already in the tree.
+git -C $ROOT/vendor/ns-runtimes sparse-checkout add /NativeScript/runtime/android/jsi/ /NativeScript/ffi/jni/jsi/ \
+  /NativeScript/napi/common/ /platforms/android/test-app/runtime/src/main/java/ \
+  /platforms/android/test-app/runtime/consumer-rules.pro /platforms/android/test-app/runtime-binding-generator/src/main/java/ \
+  /platforms/android/test-app/build-tools/android-metadata-generator/ /packages/react-native/android/
+for patch in ns-android-host-signals ns-android-host-microtasks ns-android-host-exits; do
+  git -C $ROOT/vendor/ns-runtimes apply --reverse --check $ROOT/patches/$patch.patch 2>/dev/null ||
+    git -C $ROOT/vendor/ns-runtimes apply $ROOT/patches/$patch.patch
+done
+
+# The Android Hermes the runtime AAR links: the bundle Exact pins for its own Android VM, so one hermesc writes
+# bytecode for both.
+PINS=$ROOT/vendor/exact/vendor/ibex/crates/hermes-lean-sys/build_support.rs
+HERMES_TAG=$(sed -n 's/.*RELEASE_TAG: &str = "\([^"]*\)".*/\1/p' $PINS)
+HERMES_ANDROID=$HOME/.cache/ns-exact/hermes/$HERMES_TAG/aarch64-linux-android
+if [ ! -f $HERMES_ANDROID/hermes-input-receipt.json ]; then
+  asset=hermes-vanilla-aarch64-linux-android.tar.gz
+  sha=$(grep -A2 'target: "aarch64-linux-android"' $PINS | sed -n 's/.*sha256: "\([0-9a-f]*\)".*/\1/p')
+  mkdir -p $HERMES_ANDROID.tmp
+  curl -fsSL -o $HERMES_ANDROID.tmp/$asset https://github.com/expo/ibex2/releases/download/$HERMES_TAG/$asset
+  if [ "$(shasum -a 256 $HERMES_ANDROID.tmp/$asset | cut -d' ' -f1)" != "$sha" ]; then
+    echo "setup.sh: $asset does not match the sha256 Exact pins ($sha)" >&2
+    rm -rf $HERMES_ANDROID.tmp
+    exit 1
+  fi
+  tar -xzf $HERMES_ANDROID.tmp/$asset -C $HERMES_ANDROID.tmp
+  rm $HERMES_ANDROID.tmp/$asset
+  mv $HERMES_ANDROID.tmp $HERMES_ANDROID
+fi
+
 if [ ! -d $ROOT/vendor/ns-metadata-generator-v1/.git ]; then
   git clone --filter=blob:none --no-checkout https://github.com/NativeScript/runtimes.git $ROOT/vendor/ns-metadata-generator-v1
   git -C $ROOT/vendor/ns-metadata-generator-v1 fetch origin $GENERATOR_V1_COMMIT

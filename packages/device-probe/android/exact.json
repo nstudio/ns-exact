@@ -1,0 +1,18 @@
+{
+  "kind": "implementation",
+  "implements": "@ns-exact/device-probe@^0.1",
+  "platform": "android",
+  "targets": ["android"],
+  "shapes": {},
+  "options": {},
+  "names": [],
+  "views": ["ns-level"],
+  "hatches": [],
+  "artifacts": [],
+  "sources": {
+    "kotlin": ["."]
+  },
+  "maven": ["org.nativescript.exact:runtime:0.1.0-dev.3"],
+  "mavenRepositories": [{ "url": "https://localhost:8743", "groups": ["org.nativescript.exact"] }],
+  "class": "nsexact.deviceprobe.DeviceProbePackage"
+}

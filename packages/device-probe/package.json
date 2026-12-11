@@ -1,0 +1,10 @@
+{
+  "name": "@ns-exact/device-probe",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The device's model, system and battery, and a level slider, implemented in TypeScript with NativeScript on Android.",
+  "exports": {
+    ".": "./exact.json",
+    "./android": "./android/exact.json"
+  }
+}

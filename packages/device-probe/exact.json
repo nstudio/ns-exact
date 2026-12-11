@@ -1,0 +1,37 @@
+{
+  "kind": "interface",
+  "name": "@ns-exact/device-probe",
+  "version": "0.1.0",
+  "grants": [],
+  "substitute": "implementation",
+  "shapes": {
+    "DeviceProbe": {
+      "model": "string",
+      "system": "string",
+      "battery": "number",
+      "heap": "number",
+      "engine": "string",
+      "worker": "string"
+    }
+  },
+  "views": {
+    "ns-level": {
+      "props": {
+        "level": "option<string>"
+      },
+      "events": ["change"]
+    }
+  },
+  "names": [
+    {
+      "send": "probe",
+      "permission": "none",
+      "options": {},
+      "answers": "DeviceProbe",
+      "substitute": {
+        "unsupported": ["web", "ios", "macos", "linux", "windows", "terminal"],
+        "default": { "model": "", "system": "", "battery": 0, "heap": 0, "engine": "", "worker": "" }
+      }
+    }
+  ]
+}

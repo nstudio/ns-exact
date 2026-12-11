@@ -1,0 +1,36 @@
+{
+  "host": {
+    "web": {},
+    "android": {
+      "maven": [
+        "org.nativescript.exact.app:org.nativescript.exact.nsdroid:0.0.0-b280af4125527992"
+      ],
+      "mavenRepositories": [
+        {
+          "url": "https://localhost:8743",
+          "groups": [
+            "org.nativescript.exact.app"
+          ]
+        }
+      ]
+    }
+  },
+  "deploy": {
+    "store": {
+      "web": "0"
+    }
+  },
+  "$schema": ".exact/checkout/scripts/app.schema.json",
+  "name": "Nsdroid",
+  "short_name": "Nsdroid",
+  "id": "org.nativescript.exact.nsdroid",
+  "start_url": "/",
+  "display": "standalone",
+  "app": {
+    "id": "org.nativescript.exact.nsdroid",
+    "name": "Nsdroid"
+  },
+  "modules": [
+    "ns-swatch"
+  ]
+}

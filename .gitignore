@@ -10,3 +10,5 @@ app.contract.d.ts
 apps/*/modules/apple/NSExact.xcframework/
 apps/*/modules/apple/NSExactModule.swift
 apps/*/modules/apple/NSExactTags.swift
+apps/*/modules/android/NSExactBytecode.kt
+apps/*/modules/android/NSExactModule.kt
