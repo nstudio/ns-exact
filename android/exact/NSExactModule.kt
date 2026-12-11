@@ -59,12 +59,19 @@ class Module : ExactModule() {
         throw IllegalStateException("the app has no NativeScript bundle: run scripts/nsx-android.mjs build <app>", e)
     }
 
+    @Suppress("UNCHECKED_CAST")
+    private fun metadata(): Array<ByteArray> = try {
+        Class.forName("exact.app.NSExactMetadata").getMethod("streams").invoke(null) as Array<ByteArray>
+    } catch (e: ClassNotFoundException) {
+        throw IllegalStateException("the app has no NativeScript metadata: run scripts/nsx-android.mjs build <app>", e)
+    }
+
     private fun started(): Host? {
         if (client != 0) return Host.get()
         if (startError != null) return null
         val began = System.nanoTime()
         try {
-            client = Host.attach(context.application, bundle(), "app", context.agent, seam)
+            client = Host.attach(context.application, bundle(), ::metadata, "app", context.agent, seam)
         } catch (e: Throwable) {
             startError = e.message ?: e.javaClass.name
             Log.e(TAG, "app: NativeScript did not start: $startError")

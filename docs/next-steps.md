@@ -111,7 +111,10 @@ Each step below ends with something to drive and check. Before any device or new
 - **A stronger A/B:** five runs per condition of a tuning task with no new view tag (Atlas's haptic signature to a
   description, a wrong sentiment threshold), with equal-length recipes, in TypeScript, Swift and Rust. About 1 to
   1.5M tokens of agent work.
-- **Android:** NativeScript's JNI backend on the module's own Hermes, its native library from Maven (in progress).
+- **Android:** NativeScript's JNI backend on the module's own Hermes, its native library from Maven (in progress:
+  `apps/nsdroid` runs in development and production APKs). `bun scripts/nsx.mjs build <app> --target android --exact`
+  writes the bundle, the app's metadata and `NSExactNames.kt` into `modules/android`, then runs Exact's build. Next:
+  publish `org.nativescript.exact:runtime` to Maven Central, which retires `scripts/maven-dev.mjs`.
 - **Windows and Linux:** Node-API on the Hermes that runs `@nativescript/windows-napi` and linux-runtime's
   `linux-napi`; the README's "Every platform Exact targets" gives the three ways, in order.
 - **Lower deployment targets:** the bundled libffi is built for iOS 26.4 and macOS 26.0; build it for the oldest

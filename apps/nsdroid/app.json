@@ -1,19 +1,7 @@
 {
   "host": {
     "web": {},
-    "android": {
-      "maven": [
-        "org.nativescript.exact.app:org.nativescript.exact.nsdroid:0.0.0-b280af4125527992"
-      ],
-      "mavenRepositories": [
-        {
-          "url": "https://localhost:8743",
-          "groups": [
-            "org.nativescript.exact.app"
-          ]
-        }
-      ]
-    }
+    "android": {}
   },
   "deploy": {
     "store": {

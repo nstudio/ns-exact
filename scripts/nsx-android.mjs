@@ -3,35 +3,47 @@
 // of each NativeScript package it uses into the one bundle the app's APK carries, for the runtime AAR
 // (org.nativescript.exact:runtime) the packages pull in.
 //   bun scripts/nsx-android.mjs check <app dir> [--json]   type-check them against the Android SDK typings
-//   bun scripts/nsx-android.mjs build <app dir> [--no-check]
+//   bun scripts/nsx-android.mjs build <app dir> [--no-check] [--exact [<bun exact.mjs android arguments>]]
 //                                     the bundle, as Hermes bytecode in the app's modules/android/NSExactBytecode.kt;
-//                                     the app module's adapter, modules/android/NSExactModule.kt; and the app's
-//                                     metadata library (below)
+//                                     the app module's adapter, modules/android/NSExactModule.kt; and what JS can
+//                                     name (below). With --exact, then Exact's Android build of the app, with the
+//                                     runtime's repository served (scripts/maven-dev.mjs) and, when gradle.lockfile
+//                                     lacks a library the app or its packages name, --write-locks run first.
 //   bun scripts/nsx-android.mjs package <package dir>
 //                                     write the package's Kotlin adapter, android/NSExactExtension.kt
 //
 // The bundle is Kotlin, not an APK asset: an app's assets/ ship on every platform and a signed update may replace
 // them, and this is code, which only a new APK may change.
 //
-// The metadata library: what JS can name is described per app, from the classes its bundle reaches on the app's
-// release classpath (the SDK, its gradle.lockfile's libraries, Exact's own host classes), by the runtime's metadata
-// generator, which also writes the R8 rules that keep those classes and their names in an obfuscated build. Both
-// ship as org.nativescript.exact.app:<app id>:0.0.0-<hash>, an AAR in .gen/maven that scripts/maven-dev.mjs serves:
-// an AAR is the only way into an Exact APK that carries R8 rules without a patch to Exact, its assets sit outside
-// the asset root Exact's updates replace, and it is Android's alone. A build names the new version in app.json
-// host.android.maven and pins it in gradle.lockfile and gradle-verification.xml itself.
+// What JS can name is described per app, from the classes its bundle reaches on the app's release classpath (the SDK,
+// its gradle.lockfile's libraries, Exact's own host classes), by the runtime's metadata generator. Two more generated
+// files in modules/android carry it: NSExactMetadata.kt, the generator's three streams, deflated, which the adapters
+// hand the runtime; and NSExactNames.kt, one int field per library class described, named for the class. The runtime
+// AAR's consumer rules keep each class a field names, whole and by name, in a shrunk or obfuscated build: a name,
+// unlike a type, needs nothing on the app's compile classpath, which holds none of the libraries Exact itself brings.
+//
+// Exact builds into CARGO_TARGET_DIR, vendor/exact/target unless it is set.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { deflateSync } from 'node:zlib';
 import { basename, dirname, relative, resolve } from 'node:path';
 
 const root = resolve(import.meta.dir, '..');
-const [verb, dirArg, ...rest] = process.argv.slice(2);
+const [verb, dirArg, ...args] = process.argv.slice(2);
 if (!['check', 'build', 'package'].includes(verb) || !dirArg) {
-  console.error('usage: nsx-android.mjs check|build <app dir> [--json] [--no-check] | package <package dir>');
+  console.error('usage: nsx-android.mjs check|build <app dir> [--json] [--no-check] [--exact [exact.mjs android args]] | package <package dir>');
   process.exit(2);
 }
+const exactAt = args.indexOf('--exact');
+const rest = exactAt < 0 ? args : args.slice(0, exactAt), exactArgs = exactAt < 0 ? null : args.slice(exactAt + 1);
+process.env.CARGO_TARGET_DIR ||= resolve(root, 'vendor/exact/target');
+
+// The runtime AAR's consumer rules keep a class for each NSExactNames field whose name is the class's with '.' as this:
+// a letter to the JVM and to Kotlin, and in no Java class name. One rule per package depth, 1 to 12.
+const SEPARATOR = '\u01c0', DEPTHS = [1, 12];
+
 const dir = resolve(dirArg);
 const readJson = (path) => JSON.parse(readFileSync(path, 'utf8'));
 const run = (cmd, args, options = {}) => {
@@ -104,7 +116,7 @@ const modules = androidImplementations(app, extensions)
   .flatMap((p) => p.dirs.filter((d) => existsSync(resolve(d, 'NSExactExtension.kt'))).slice(0, 1).map((d) => {
     const name = readJson(resolve(d, '../exact.json')).name, spec = appDependencies[name];
     const source = typeof spec === 'string' && spec.startsWith('file:') ? resolve(app, spec.slice(5), 'android') : d;
-    return { name, file: resolve(source, 'native.ts') };
+    return { name, file: resolve(source, 'native.ts'), maven: readJson(resolve(source, 'exact.json')).maven ?? [] };
   }));
 const ownModule = resolve(app, 'modules/android/native.ts');
 if (existsSync(ownModule)) modules.unshift({ name: 'app', file: ownModule });
@@ -141,32 +153,36 @@ if (verb === 'check' || !rest.includes('--no-check')) {
   if (verb === 'check') process.exit(0);
 }
 
-const started = performance.now();
-const entry = resolve(gen, 'entry.ts');
-writeFileSync(entry, [
-  "import { __register } from 'nativescript-exact';",
-  ...modules.map((m, i) => m.name === 'app' ? `import ${JSON.stringify(m.file)};` : `import p${i} from ${JSON.stringify(m.file)};\n__register(${JSON.stringify(m.name)}, p${i});`),
-].join('\n') + '\n');
-const built = await Bun.build({
-  entrypoints: [entry],
-  target: 'browser',
-  format: 'iife',
-  minify: false,
-  plugins: [{ name: 'nsx-android', setup(b) {
-    b.onResolve({ filter: /^nativescript-exact$/ }, () => ({ path: runtime }));
-  } }],
-});
-if (!built.success) { for (const log of built.logs) console.error(String(log)); throw new Error('bundle failed'); }
-const js = resolve(gen, 'native.bundle.js'), hbc = resolve(gen, 'native.hbc');
-writeFileSync(js, await built.outputs[0].text());
-run(hermesc(), ['-O', '-emit-async-break-check', '-Xes6-block-scoping', '-emit-binary', '-out', hbc, js, '-w']);
+const manifest = readJson(resolve(app, 'app.json'));
 
-// Base64 in string constants of at most 60,000 characters: a class file caps each constant at 65,535 bytes.
-const encoded = readFileSync(hbc).toString('base64');
-const chunks = encoded.match(/.{1,60000}/g) ?? [];
-const kotlin = resolve(app, 'modules/android/NSExactBytecode.kt');
-mkdirSync(dirname(kotlin), { recursive: true });
-writeFileSync(kotlin, `// Written by scripts/nsx-android.mjs: the Hermes bytecode of ${modules.map((m) => m.name).join(', ')}. Do not edit.
+// The bundle and the app module's adapter, which need nothing from the app's Gradle locks.
+async function sources() {
+  const started = performance.now();
+  const entry = resolve(gen, 'entry.ts');
+  writeFileSync(entry, [
+    "import { __register } from 'nativescript-exact';",
+    ...modules.map((m, i) => m.name === 'app' ? `import ${JSON.stringify(m.file)};` : `import p${i} from ${JSON.stringify(m.file)};\n__register(${JSON.stringify(m.name)}, p${i});`),
+  ].join('\n') + '\n');
+  const built = await Bun.build({
+    entrypoints: [entry],
+    target: 'browser',
+    format: 'iife',
+    minify: false,
+    plugins: [{ name: 'nsx-android', setup(b) {
+      b.onResolve({ filter: /^nativescript-exact$/ }, () => ({ path: runtime }));
+    } }],
+  });
+  if (!built.success) { for (const log of built.logs) console.error(String(log)); throw new Error('bundle failed'); }
+  const js = resolve(gen, 'native.bundle.js'), hbc = resolve(gen, 'native.hbc');
+  writeFileSync(js, await built.outputs[0].text());
+  run(hermesc(), ['-O', '-emit-async-break-check', '-Xes6-block-scoping', '-emit-binary', '-out', hbc, js, '-w']);
+
+  // Base64 in string constants of at most 60,000 characters: a class file caps each constant at 65,535 bytes.
+  const encoded = readFileSync(hbc).toString('base64');
+  const chunks = encoded.match(/.{1,60000}/g) ?? [];
+  const kotlin = resolve(app, 'modules/android/NSExactBytecode.kt');
+  mkdirSync(dirname(kotlin), { recursive: true });
+  writeFileSync(kotlin, `// Written by scripts/nsx-android.mjs: the Hermes bytecode of ${modules.map((m) => m.name).join(', ')}. Do not edit.
 package exact.app
 
 object NSExactBytecode {
@@ -178,52 +194,104 @@ ${chunks.map((c) => `        "${c}",`).join('\n')}
     fun bytes(): ByteArray = java.util.Base64.getDecoder().decode(parts.joinToString(""))
 }
 `);
-console.log(`${modules.map((m) => m.name).join(', ')} -> ${relative(process.cwd(), kotlin)} (${statSync(hbc).size} bytes of bytecode) in ${Math.round(performance.now() - started)} ms`);
+  console.log(`${modules.map((m) => m.name).join(', ')} -> ${relative(process.cwd(), kotlin)} (${statSync(hbc).size} bytes of bytecode) in ${Math.round(performance.now() - started)} ms`);
 
-// The app module's adapter, with the Android tags of app.json "modules" (a tag, or { tag, hosts } naming android).
-const manifest = readJson(resolve(app, 'app.json'));
-const adapter = resolve(app, 'modules/android/NSExactModule.kt');
-if (existsSync(ownModule)) {
-  const tags = (manifest.modules ?? []).flatMap((m) => typeof m === 'string' ? [m] : !m.hosts || m.hosts.includes('android') ? [m.tag] : []);
-  writeFileSync(adapter, readFileSync(resolve(root, 'android/exact/NSExactModule.kt'), 'utf8')
-    .replace('__TAGS__', tags.map((t) => JSON.stringify(t)).join(', ')));
-} else {
-  rmSync(adapter, { force: true });
+  // The app module's adapter, with the Android tags of app.json "modules" (a tag, or { tag, hosts } naming android).
+  const adapter = resolve(app, 'modules/android/NSExactModule.kt');
+  if (existsSync(ownModule)) {
+    const tags = (manifest.modules ?? []).flatMap((m) => typeof m === 'string' ? [m] : !m.hosts || m.hosts.includes('android') ? [m.tag] : []);
+    writeFileSync(adapter, readFileSync(resolve(root, 'android/exact/NSExactModule.kt'), 'utf8')
+      .replace('__TAGS__', tags.map((t) => JSON.stringify(t)).join(', ')));
+  } else {
+    rmSync(adapter, { force: true });
+  }
+
+  return js;
 }
 
-const metadataStarted = performance.now();
-const library = await metadataLibrary(js);
-console.log(`metadata: ${library.summary} -> ${library.coordinate} in ${Math.round(performance.now() - metadataStarted)} ms`);
-pinLibrary(library);
+// What JS can name, from the app's locked classpath.
+async function metadata(js) {
+  const started = performance.now();
+  const described = await describe(js);
+  console.log(`metadata: ${described.summary} -> ${relative(process.cwd(), resolve(app, 'modules/android'))}/NSExactMetadata.kt, NSExactNames.kt in ${Math.round(performance.now() - started)} ms`);
+}
 
-// Where Exact's own Android host classes (dev.exact.*) are: its canvas module's compile jar, which every Exact
-// Android build of this app leaves in the app's build directories.
+if (!exactArgs) {
+  await metadata(await sources());
+} else {
+  const { start, gradleEnv } = await import(resolve(root, 'scripts/maven-dev.mjs'));
+  const js = await sources();
+  const repository = await start();
+  try {
+    const env = { ...process.env, ...gradleEnv() };
+    if (!locksCover()) {
+      console.log('gradle.lockfile lacks a library the app or its packages name: bun exact.mjs android --write-locks first');
+      await exact(['--write-locks'], env);
+    }
+    await metadata(js);
+    await exact(exactArgs, env);
+  } finally {
+    repository.stop();
+  }
+}
+
+// Whether the app's Gradle locks and checksums pin every Maven library app.json and its NativeScript packages name.
+function locksCover() {
+  const lock = resolve(app, 'gradle.lockfile'), checksums = resolve(app, 'gradle-verification.xml');
+  if (!existsSync(lock) || !existsSync(checksums)) return false;
+  const pinned = new Set(readFileSync(lock, 'utf8').split('\n').map((line) => line.split('=')[0]));
+  const verified = readFileSync(checksums, 'utf8');
+  return [...(manifest.host?.android?.maven ?? []), ...modules.flatMap((m) => m.maven ?? [])].every((c) => {
+    const [group, name, version] = c.split(':');
+    return pinned.has(c) && verified.includes(`<component group="${group}" name="${name}" version="${version}">`);
+  });
+}
+
+// Exact's Android build of the app, by the app's own exact.mjs; asynchronous, so the repository keeps serving.
+async function exact(extra, env) {
+  const cmd = [process.execPath, resolve(app, 'exact.mjs'), 'android', ...extra];
+  console.log(`$ bun exact.mjs ${cmd.slice(2).join(' ')}`);
+  const status = await Bun.spawn({ cmd, cwd: app, env, stdio: ['inherit', 'inherit', 'inherit'] }).exited;
+  if (status !== 0) process.exit(status);
+}
+
+// Where Exact's own Android host classes (dev.exact.*) are: its canvas module's compile jar, in the app's build
+// directories. Exact's build of the app leaves it there; without one yet, Exact's Gradle project makes it alone.
 async function exactHostJar() {
   const { resolveApp } = await import(resolve(root, 'vendor/exact/scripts/app.mjs'));
-  const { apkDirs } = await import(resolve(root, 'vendor/exact/scripts/agent-android.mjs'));
-  const jar = resolve(apkDirs(resolveApp(app)).canvas, 'intermediates/compile_library_classes_jar/release/bundleLibCompileToJarRelease/classes.jar');
-  if (!existsSync(jar)) throw new Error(`the bundle names dev.exact classes, which are described from ${jar}: build the app once with bun exact.mjs android`);
+  const { androidJavaEnv, apkDirs } = await import(resolve(root, 'vendor/exact/scripts/agent-android.mjs'));
+  const dirs = apkDirs(resolveApp(app));
+  const jar = resolve(dirs.canvas, 'intermediates/compile_library_classes_jar/release/bundleLibCompileToJarRelease/classes.jar');
+  if (existsSync(jar)) return jar;
+  const env = androidJavaEnv(process.env);
+  if (!env) throw new Error('no JDK for Exact\'s Android build: bun .exact/checkout/scripts/exact.mjs setup --check names what is missing');
+  const reader = resolve(root, 'vendor/exact/host/android');
+  console.log(`dev.exact classes: building Exact's canvas compile jar into ${relative(process.cwd(), dirs.canvas)}`);
+  run(resolve(reader, 'gradlew'), ['-p', reader, ':canvas:bundleLibCompileToJarRelease', `-PcanvasBuildDir=${dirs.canvas}`,
+    '--project-cache-dir', dirs.cache, `-Pkotlin.project.persistent.dir=${dirs.kotlin}`, '--console=plain', '-q'], { env, maxBuffer: 1 << 26 });
+  if (!existsSync(jar)) throw new Error(`Exact's canvas build wrote no ${jar}`);
   return jar;
 }
 
 // The app's release classpath as its gradle.lockfile pins it, each library's file checked against
 // gradle-verification.xml: from Gradle's cache, a local repository of ours, or Google's Maven or Maven Central.
-async function lockedClasspath(skipGroup) {
+async function lockedClasspath() {
   const lock = resolve(app, 'gradle.lockfile'), checksums = resolve(app, 'gradle-verification.xml');
   if (!existsSync(lock) || !existsSync(checksums)) {
-    throw new Error(`${app} has no gradle.lockfile: run bun exact.mjs android --write-locks, then build again, so the classpath its JS can name is known`);
+    throw new Error(`${app} has no gradle.lockfile, so the classpath its JS can name is unknown: build with --exact, which writes it first`);
   }
   const coordinates = readFileSync(lock, 'utf8').split('\n')
     .map((line) => line.match(/^([^#=\s]+):([^:=]+):([^:=]+)=(.*)$/))
-    .filter((m) => m && m[4].split(',').includes('releaseRuntimeClasspath') && m[1] !== skipGroup)
+    .filter((m) => m && m[4].split(',').includes('releaseRuntimeClasspath'))
     .map(([, group, name, version]) => ({ group, name, version }));
   const verification = readFileSync(checksums, 'utf8');
   const gradleCache = resolve(process.env.GRADLE_USER_HOME || resolve(homedir(), '.gradle'), 'caches/modules-2/files-2.1');
-  const ours = [resolve(root, 'android/runtime/build/repo'), resolve(root, '.gen/maven')];
+  const ours = [resolve(root, 'android/runtime/build/repo')];
   const cache = resolve(homedir(), '.cache/ns-exact/classpath');
   const files = [], missing = [];
   for (const c of coordinates) {
-    const block = verification.match(new RegExp(`<component group="${escaped(c.group)}" name="${escaped(c.name)}" version="${escaped(c.version)}">([\\s\\S]*?)</component>`))?.[1] ?? '';
+    const block = verification.match(new RegExp(`<component group="${escaped(c.group)}" name="${escaped(c.name)}" version="${escaped(c.version)}">([\\s\\S]*?)</component>`))?.[1];
+    if (block === undefined) { missing.push(`${c.group}:${c.name}:${c.version} (no checksums in gradle-verification.xml)`); continue; }
     const artifacts = [...block.matchAll(/<artifact name="([^"]+)">\s*<sha256 value="([0-9a-f]{64})"/g)]
       .map(([, file, sha]) => ({ file, sha })).filter((a) => /\.(aar|jar)$/.test(a.file) && !/-(sources|javadoc)\.jar$/.test(a.file));
     for (const a of artifacts) {
@@ -290,9 +358,7 @@ function generatorClasspath() {
   return readdirSync(lib).filter((f) => f.endsWith('.jar')).map((f) => resolve(lib, f)).join(':');
 }
 
-async function metadataLibrary(bundle) {
-  const group = 'org.nativescript.exact.app', name = manifest.app?.id ?? manifest.id;
-  if (!/^[A-Za-z0-9_.-]+$/.test(name ?? '')) throw new Error('app.json names no app id for the metadata library');
+async function describe(bundle) {
   const work = resolve(gen, 'metadata');
   rmSync(work, { recursive: true, force: true });
   mkdirSync(resolve(work, 'out'), { recursive: true });
@@ -316,108 +382,81 @@ async function metadataLibrary(bundle) {
 
   const sdk = resolve(process.env.ANDROID_HOME || resolve(homedir(), 'Library/Android/sdk'), 'platforms/android-37.2/android.jar');
   if (!existsSync(sdk)) throw new Error(`no ${sdk}: install the Android SDK platform 37.2, which Exact compiles against`);
-  const libraries = classJars(await lockedClasspath(group), resolve(work, 'jars'));
+  const libraries = classJars(await lockedClasspath(), resolve(work, 'jars'));
   const host = /^dev\.exact[.:]/m.test(entries) ? [await exactHostJar()] : [];
   writeFileSync(resolve(work, 'mdg-java-dependencies.txt'), [sdk, ...libraries, ...host].join('\n') + '\n');
   writeFileSync(resolve(work, 'mdg-java-out.txt'), '');
   writeFileSync(resolve(work, 'mdg-output-dir.txt'), resolve(work, 'out') + '\n');
   const java = process.env.JAVA_HOME ? resolve(process.env.JAVA_HOME, 'bin/java') : 'java';
   const generated = run(java, ['-cp', generatorClasspath(), 'com.telerik.metadata.Generator', 'enforceClosure=true', `proguardOut=${resolve(work, 'closure.pro')}`], { cwd: work, maxBuffer: 1 << 28 });
-  const retained = generated.match(/retained (\d+) after closure/)?.[1];
+  const retained = new Set([...readFileSync(resolve(work, 'closure.pro'), 'utf8').matchAll(/^-keep class ([^\s*]+) \{ \*; \}$/gm)].map((m) => m[1]));
 
-  // Keep rules for the retained classes R8 sees: the SDK's are not the app's to shrink or rename. Names are kept
-  // too, so the build obfuscates everything else; the runtime's own rules keep com.tns and org.nativescript.exact.
-  const platform = new Set(run('unzip', ['-Z1', sdk], { maxBuffer: 1 << 28 }).split('\n')
-    .filter((e) => e.endsWith('.class')).map((e) => e.slice(0, -6).replaceAll('/', '.')));
-  const keeps = [...readFileSync(resolve(work, 'closure.pro'), 'utf8').matchAll(/^-keep class (\S+) \{ \*; \}$/gm)]
-    .map((m) => m[1]).filter((c) => !platform.has(c) && !/^(com\.tns|org\.nativescript\.exact)\./.test(c) && !c.includes('*'));
-  const rules = [
-    '# Written by scripts/nsx-android.mjs: the classes this app\'s NativeScript bundle can name, which the runtime',
-    '# finds by name through the metadata beside these rules. Do not edit.',
-    '-keepattributes InnerClasses,EnclosingMethod',
-    ...keeps.map((c) => `-keep class ${c} { *; }`),
-  ].join('\n') + '\n';
+  const classesOf = (jar) => run('unzip', ['-Z1', jar], { maxBuffer: 1 << 28 }).split('\n')
+    .filter((e) => e.endsWith('.class')).map((e) => e.slice(0, -6).replaceAll('/', '.'));
+  const platform = new Set(classesOf(sdk));
+  const classpath = new Set([...platform, ...[...libraries, ...host].flatMap(classesOf)]);
 
-  // The AAR, byte for byte the same for the same metadata and rules, versioned by its content.
-  const aar = resolve(work, 'aar');
-  mkdirSync(resolve(aar, 'assets/nativescript-metadata'), { recursive: true });
-  mkdirSync(resolve(aar, 'META-INF/com/android/build/gradle'), { recursive: true });
-  const dat = ['treeNodeStream.dat', 'treeStringsStream.dat', 'treeValueStream.dat'];
-  for (const f of dat) writeFileSync(resolve(aar, 'assets/nativescript-metadata', f), readFileSync(resolve(work, 'out', f)));
-  writeFileSync(resolve(aar, 'AndroidManifest.xml'), `<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.nativescript.exact.app.metadata" />\n`);
-  writeFileSync(resolve(aar, 'proguard.txt'), rules);
-  writeFileSync(resolve(aar, 'R.txt'), '');
-  writeFileSync(resolve(aar, 'META-INF/com/android/build/gradle/aar-metadata.properties'), 'aarFormatVersion=1.0\naarMetadataVersion=1.0\nminCompileSdk=1\n');
-  const empty = resolve(work, 'empty');
-  mkdirSync(resolve(empty, 'META-INF'), { recursive: true });
-  writeFileSync(resolve(empty, 'META-INF/MANIFEST.MF'), 'Manifest-Version: 1.0\n');
-  const contents = ['AndroidManifest.xml', 'R.txt', 'proguard.txt', 'META-INF/com/android/build/gradle/aar-metadata.properties', ...dat.map((f) => `assets/nativescript-metadata/${f}`)];
-  const stamp = new Date('1980-02-01T00:00:00Z');
-  for (const f of [...contents.map((c) => resolve(aar, c)), resolve(empty, 'META-INF/MANIFEST.MF')]) utimesSync(f, stamp, stamp);
-  run('zip', ['-X', '-q', resolve(aar, 'classes.jar'), 'META-INF/MANIFEST.MF'], { cwd: empty });
-  utimesSync(resolve(aar, 'classes.jar'), stamp, stamp);
-  const version = `0.0.0-${sha256(Buffer.concat([...contents, 'classes.jar'].map((c) => readFileSync(resolve(aar, c))))).slice(0, 16)}`;
-  const coordinate = { group, name, version };
-  const repo = resolve(root, '.gen/maven', groupPath(coordinate));
-  rmSync(dirname(repo), { recursive: true, force: true });
-  mkdirSync(repo, { recursive: true });
-  const aarFile = resolve(repo, `${name}-${version}.aar`), pomFile = resolve(repo, `${name}-${version}.pom`);
-  rmSync(aarFile, { force: true });
-  run('zip', ['-X', '-q', '-D', aarFile, 'classes.jar', ...contents], { cwd: aar });
-  writeFileSync(pomFile, `<?xml version="1.0" encoding="UTF-8"?>
-<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
-  <modelVersion>4.0.0</modelVersion>
-  <groupId>${group}</groupId>
-  <artifactId>${name}</artifactId>
-  <version>${version}</version>
-  <packaging>aar</packaging>
-</project>
+  // What the bundle names that the metadata lacks is undefined in JS. The harvester also reads strings and JS
+  // properties as names (android.permission.POST_NOTIFICATIONS), so a top-level class counts as missing only in a
+  // package the classpath has; a nested name may be a field, so it counts only when the class exists.
+  const packages = new Set([...classpath].map((c) => c.slice(0, c.lastIndexOf('.'))));
+  const absent = new Set(), undescribed = new Set();
+  for (const [, pkg, path] of entries.matchAll(/^([\w.$]+):([A-Za-z_$][\w$.]*)$/gm)) {
+    const parts = path.split('.');
+    if (!classpath.has(`${pkg}.${parts[0]}`) && packages.has(pkg)) absent.add(`${pkg}.${parts[0]}`);
+    for (let n = 1; n <= parts.length; n++) {
+      const name = `${pkg}.${parts.slice(0, n).join('$')}`;
+      if (classpath.has(name) && !retained.has(name)) undescribed.add(name);
+    }
+  }
+  const problems = [
+    ...[...absent].sort().map((c) => `${c} is not on the app's classpath (the SDK, gradle.lockfile's libraries, Exact's own classes)`),
+    ...[...undescribed].sort().map((c) => `${c} is on the classpath, but the metadata generator did not describe it`),
+  ];
+  if (problems.length) throw new Error(`the bundle names classes JS cannot reach:\n  ${problems.join('\n  ')}`);
+
+  // The classes R8 sees: the SDK's are not the app's to shrink or rename, and the runtime's own rules keep com.tns
+  // and org.nativescript.exact.
+  const names = [...retained].filter((c) => !platform.has(c) && !/^(com\.tns|org\.nativescript\.exact)\./.test(c)).sort();
+  const outOfReach = names.filter((c) => { const depth = c.split('.').length - 1; return depth < DEPTHS[0] || depth > DEPTHS[1]; });
+  if (outOfReach.length) throw new Error(`no keep rule covers ${outOfReach.join(', ')}: the runtime's consumer rules cover package depths ${DEPTHS[0]} to ${DEPTHS[1]}`);
+  write(resolve(app, 'modules/android/NSExactNames.kt'), `// Written by scripts/nsx-android.mjs: the library classes this app's NativeScript bundle can name, each kept
+// whole and by name in a shrunk build by the runtime AAR's consumer rules, which read these field names. Do not edit.
+package exact.app
+
+object NSExactNames {
+${names.map((c) => `    @JvmField val \`${c.replaceAll('.', SEPARATOR)}\`: Int = 0`).join('\n')}
+}
 `);
-  const bytes = dat.reduce((n, f) => n + statSync(resolve(work, 'out', f)).size, 0);
-  return {
-    ...coordinate,
-    coordinate: `${group}:${name}:${version}`,
-    artifacts: [aarFile, pomFile].map((f) => ({ file: basename(f), sha: sha256(readFileSync(f)) })),
-    summary: `${retained ?? '?'} classes described (${(bytes / 1024).toFixed(0)} KB, ${(statSync(aarFile).size / 1024).toFixed(0)} KB packed), ${keeps.length} kept from R8`,
-  };
+
+  // Each stream deflated, since an APK stores its dex uncompressed, then as base64 in string constants of at most
+  // 60,000 characters (a class file caps one at 65,535 bytes), a multiple of 4, so each decodes alone.
+  const streams = ['treeNodeStream.dat', 'treeStringsStream.dat', 'treeValueStream.dat'].map((f) => readFileSync(resolve(work, 'out', f)));
+  const constants = (bytes) => (deflateSync(bytes, { level: 9 }).toString('base64').match(/.{1,60000}/g) ?? []).map((c) => `        "${c}",`).join('\n');
+  write(resolve(app, 'modules/android/NSExactMetadata.kt'), `// Written by scripts/nsx-android.mjs: the NativeScript metadata of what this app's bundle can name, the runtime's
+// metadata generator's three streams. Do not edit.
+package exact.app
+
+object NSExactMetadata {
+${['nodes', 'strings', 'values'].map((name, i) => `    private val ${name} = arrayOf<String>(\n${constants(streams[i])}\n    )`).join('\n\n')}
+
+    private fun decode(parts: Array<String>): ByteArray {
+        val decoder = java.util.Base64.getDecoder()
+        val deflated = java.io.ByteArrayOutputStream()
+        for (part in parts) deflated.write(decoder.decode(part))
+        return java.util.zip.InflaterInputStream(java.io.ByteArrayInputStream(deflated.toByteArray())).use { it.readBytes() }
+    }
+
+    @JvmStatic
+    fun streams(): Array<ByteArray> = arrayOf(decode(nodes), decode(strings), decode(values))
+}
+`);
+  const bytes = streams.reduce((n, b) => n + b.length, 0);
+  return { summary: `${generated.match(/retained (\d+) after closure/)?.[1] ?? retained.size} classes described (${(bytes / 1024).toFixed(0)} KB), ${names.length} library classes kept by name` };
 }
 
-// Names the library in app.json and pins it in the app's Gradle locks, as --write-locks would.
-function pinLibrary(lib) {
-  const url = process.env.NSX_MAVEN_URL ?? 'https://localhost:8743';
-  const android = (manifest.host ??= {}).android ??= {};
-  const before = JSON.stringify(manifest);
-  android.maven = [...(android.maven ?? []).filter((c) => !c.startsWith(`${lib.group}:${lib.name}:`)), lib.coordinate];
-  const repos = android.mavenRepositories ??= [];
-  if (!repos.some((r) => r.groups?.includes(lib.group))) {
-    const same = repos.find((r) => r.url === url);
-    if (same) same.groups.push(lib.group); else repos.push({ url, groups: [lib.group] });
-  }
-  if (JSON.stringify(manifest) !== before) {
-    writeFileSync(resolve(app, 'app.json'), JSON.stringify(manifest, null, 2) + '\n');
-    console.log(`app.json host.android.maven: ${lib.coordinate}`);
-  }
-
-  const lock = resolve(app, 'gradle.lockfile'), checksums = resolve(app, 'gradle-verification.xml');
-  if (!existsSync(lock) || !existsSync(checksums)) return;
-  const lines = readFileSync(lock, 'utf8').split('\n');
-  const prefix = `${lib.group}:${lib.name}:`;
-  const runtime = lines.find((l) => l.startsWith('org.nativescript.exact:runtime:'));
-  const configurations = runtime?.split('=')[1] ?? 'releaseRuntimeClasspath';
-  const kept = lines.filter((l) => !l.startsWith(prefix));
-  const header = kept.filter((l) => l.startsWith('#')), body = kept.filter((l) => l && !l.startsWith('#') && !l.startsWith('empty='));
-  const empty = kept.filter((l) => l.startsWith('empty='));
-  body.push(`${lib.coordinate}=${configurations}`);
-  body.sort();
-  writeFileSync(lock, [...header, ...body, ...empty, ''].join('\n'));
-
-  let xml = readFileSync(checksums, 'utf8');
-  xml = xml.replace(new RegExp(`\\n      <component group="${escaped(lib.group)}" name="${escaped(lib.name)}" version="[^"]+">[\\s\\S]*?</component>`, 'g'), '');
-  const block = `      <component group="${lib.group}" name="${lib.name}" version="${lib.version}">\n` +
-    lib.artifacts.map((a) => `         <artifact name="${a.file}">\n            <sha256 value="${a.sha}" origin="Generated by Gradle"/>\n         </artifact>\n`).join('') +
-    '      </component>\n';
-  const next = [...xml.matchAll(/^      <component group="([^"]+)" name="([^"]+)"/gm)]
-    .find((m) => m[1] > lib.group || (m[1] === lib.group && m[2] > lib.name));
-  xml = next ? xml.slice(0, next.index) + block + xml.slice(next.index) : xml.replace('   </components>', `${block}   </components>`);
-  writeFileSync(checksums, xml);
+// Leaves a generated file untouched when it would not change, so Exact's build does not recompile it.
+function write(path, text) {
+  mkdirSync(dirname(path), { recursive: true });
+  if (!existsSync(path) || readFileSync(path, 'utf8') !== text) writeFileSync(path, text);
 }
