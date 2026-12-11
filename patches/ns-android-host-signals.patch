@@ -1,0 +1,21 @@
+diff --git a/NativeScript/runtime/android/jsi/Runtime.cpp b/NativeScript/runtime/android/jsi/Runtime.cpp
+index b5c49f7d..f1d47059 100644
+--- a/NativeScript/runtime/android/jsi/Runtime.cpp
++++ b/NativeScript/runtime/android/jsi/Runtime.cpp
+@@ -105,6 +105,8 @@ void Runtime::Init(JavaVM *vm) {
+         NativeScriptException::Init();
+     }
+ 
++#if !defined(NS_NO_CRASH_HANDLERS)
++    // NS_NO_CRASH_HANDLERS leaves these process-wide handlers to the app, whose crash reporting relies on them.
+     // handle SIGABRT/SIGSEGV only on API level > 20 as the handling is not so efficient in older versions
+     if (m_androidVersion > 20) {
+         struct sigaction action = {};
+@@ -127,6 +129,7 @@ void Runtime::Init(JavaVM *vm) {
+ 
+     // Log uncaught native exceptions before aborting.
+     std::set_terminate(LogAndAbortUncaught);
++#endif
+ }
+ 
+ /**
