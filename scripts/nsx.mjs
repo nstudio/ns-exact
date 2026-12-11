@@ -388,34 +388,21 @@ if (!existsSync(seamObj) || newest(seamInputs) > statSync(seamObj).mtimeMs) {
   run('xcrun', ['--sdk', target.sdk, 'clang++', ...cxx, '-c', seamInputs[0], '-o', seamObj]);
 }
 
-// The module links no Hermes: the seam makes its runtime from the one Exact's executable exports.
-// The few Hermes symbols the seam names (a RuntimeConfig's default crash manager) are resolved at
-// launch from that executable (-U in app.json, below), as weak imports, so a process without them,
-// such as the production build's roster probe, still loads the dylib. JSI stays the module's own:
-// a release executable keeps only the JSI functions Exact itself calls.
-const symbols = (args) => new Set(run('nm', args).split('\n').map((l) => l.trim().split(/\s+/).pop()).filter(Boolean));
-const hermesDefined = symbols(['-gUj', resolve(hermes, 'lib/libhermesvmlean_a.a')]);
-const fromHost = [...symbols(['-uj', bridgeObj, seamObj])].filter((s) => hermesDefined.has(s)).sort();
-for (const obj of [bridgeObj, seamObj]) weakenImports(obj, new Set(fromHost));
-
-// Sets N_WEAK_REF on the named undefined symbols of a thin 64-bit Mach-O object.
-function weakenImports(file, names) {
-  const bytes = readFileSync(file);
-  if (bytes.readUInt32LE(0) !== 0xfeedfacf) throw new Error(`${file} is not a thin 64-bit Mach-O object`);
-  let at = 32;
-  for (let i = 0, count = bytes.readUInt32LE(16); i < count; i++, at += bytes.readUInt32LE(at + 4)) {
-    if (bytes.readUInt32LE(at) !== 0x2) continue; // LC_SYMTAB
-    const symoff = bytes.readUInt32LE(at + 8), nsyms = bytes.readUInt32LE(at + 12), stroff = bytes.readUInt32LE(at + 16);
-    for (let n = 0; n < nsyms; n++) {
-      const entry = symoff + n * 16, type = bytes[entry + 4];
-      if ((type & 0x0e) !== 0 || !(type & 0x01)) continue; // undefined and external only
-      const start = stroff + bytes.readUInt32LE(entry);
-      const name = bytes.toString('latin1', start, bytes.indexOf(0, start));
-      if (names.has(name)) bytes.writeUInt16LE(bytes.readUInt16LE(entry + 6) | 0x0040, entry + 6);
-    }
-  }
-  writeFileSync(file, bytes);
-}
+// The module's own Hermes, the build Exact pins: the full VM, which compiles source, in a development
+// build, the lean one in a release. One relocatable object holds it with the bridge, the seam and JSI,
+// and exports only the seam's nsx_* functions, so it never binds to the Hermes and JSI an Exact
+// development executable exports, nor they to it. Hermes's boost context switching is assembly whose
+// objects lack MH_SUBSECTIONS_VIA_SYMBOLS, which would stop the final link dead-stripping the module's
+// object; it is a second object whose symbols stay private externs, linkable but never exported.
+const vm = resolve(hermes, 'lib', dev ? 'libhermesvm_a.a' : 'libhermesvmlean_a.a');
+const exportsList = resolve(lib, 'exports.txt'), noExports = resolve(lib, 'no-exports.txt');
+writeFileSync(exportsList, '_nsx_*\n');
+writeFileSync(noExports, '');
+const relocatable = (out, inputs, list, extra = []) => run('xcrun', ['--sdk', target.sdk, 'clang++', '-target', target.triple, '-r', '-nostdlib',
+  '-o', out, ...inputs, `-Wl,-exported_symbols_list,${list}`, ...extra]);
+const moduleObj = resolve(lib, dev ? 'module.o' : 'module-lean.o'), boostObj = resolve(lib, 'boost.o');
+relocatable(moduleObj, [bridgeObj, seamObj, vm, resolve(hermes, 'lib/libjsi.a')], exportsList);
+relocatable(boostObj, ['-Wl,-all_load', resolve(hermes, 'lib/libboost_context.a')], noExports, ['-Wl,-keep_private_externs']);
 
 // The global installer is extracted from the bridge so its bytecode always matches the source being linked.
 const install = readFileSync(bridgeInputs[1], 'utf8');
@@ -481,15 +468,13 @@ const headers = resolve(slice, 'Headers');
 mkdirSync(headers, { recursive: true });
 copyFileSync(resolve(root, 'bridge/nsx.h'), resolve(headers, 'nsx.h'));
 writeFileSync(resolve(headers, 'module.modulemap'), 'module CNSExact {\n  header "nsx.h"\n  export *\n}\n');
-run('xcrun', ['libtool', '-static', '-o', resolve(slice, 'libNSExact.a'), bridgeObj, seamObj, blobObj]);
+run('xcrun', ['libtool', '-static', '-o', resolve(slice, 'libNSExact.a'), moduleObj, boostObj, blobObj]);
 const thin = (from, name) => {
   const out = resolve(slice, name);
   const archs = run('xcrun', ['lipo', '-archs', from]);
   if (archs.includes(' ')) run('xcrun', ['lipo', from, '-thin', 'arm64', '-output', out]); else copyFileSync(from, out);
 };
 thin(resolve(ns, 'NativeScript/libffi', target.libffi, 'libffi.a'), 'libnsxffi.a');
-// No Hermes: the seam makes its runtime from the one Exact's executable exports (hostRuntime in nsx.mm).
-thin(resolve(hermes, 'lib/libjsi.a'), 'libnsxjsi.a');
 // Exact compiles the module's Swift against every slice, so each must have the same seam header.
 const seamHeader = createHash('sha256').update(readFileSync(resolve(root, 'bridge/nsx.h'))).digest('hex').slice(0, 16);
 writeFileSync(resolve(slice, 'slice.json'), JSON.stringify({ id: target.id, platform: target.platform, variant: target.variant, seam: seamHeader }));
@@ -526,22 +511,25 @@ const link = manifest.host?.[target.platform]?.link ?? [];
 const needed = ['-lc++', '-licucore'].filter((a) => !link.includes(a));
 if (needed.length) console.error(`app.json host.${target.platform}.link lacks ${needed.join(' ')}, which the bridge needs: add ${JSON.stringify(needed)}`);
 
-// The -U flags for the Hermes symbols the module takes from Exact's executable (fromHost, above).
-const kept = [];
+// The module links its own Hermes, so no Hermes symbol may be left undefined (-U) in the link. Exact
+// does not dead-strip the modules library, and without it the parts of Hermes the module never calls stay,
+// statfs among them, which Exact's iOS privacy-manifest check refuses.
+const linked = [];
 for (let i = 0; i < link.length; i++) {
-  if (link[i] === '-Xlinker' && link[i + 1] === '-U' && link[i + 2] === '-Xlinker') i += 3;
-  else kept.push(link[i]);
+  if (link[i] === '-Xlinker' && link[i + 1] === '-U' && link[i + 2] === '-Xlinker' && /hermes/.test(link[i + 3] ?? '')) i += 3;
+  else linked.push(link[i]);
 }
-const linked = [...kept, ...fromHost.flatMap((s) => ['-Xlinker', '-U', '-Xlinker', s])];
-if (JSON.stringify(linked) !== JSON.stringify(link)) {
+const deadStrip = linked.some((a, i) => a === '-dead_strip' && linked[i - 1] === '-Xlinker');
+if (!deadStrip) linked.push('-Xlinker', '-dead_strip');
+if (linked.length !== link.length || !deadStrip) {
   manifest.host ??= {};
   manifest.host[target.platform] ??= {};
   manifest.host[target.platform].link = linked;
   writeFileSync(resolve(app, 'app.json'), JSON.stringify(manifest, null, 2) + '\n');
-  console.log(`app.json host.${target.platform}.link: the ${fromHost.length} Hermes symbols the module takes from Exact's executable`);
+  console.log(`app.json host.${target.platform}.link: no -U flags for Hermes symbols, which the module links itself, and -dead_strip`);
 }
 
-const sizes = { metadata: statSync(metadata).size, bytecode: statSync(hbc).size, bridgeCode: statSync(bridgeObj).size };
+const sizes = { metadata: statSync(metadata).size, bytecode: statSync(hbc).size, module: statSync(moduleObj).size };
 console.log(`NSExact.xcframework for ${targetName} in ${Math.round(performance.now() - started)} ms`, sizes);
 if (staleSlices.length) {
   console.error(`the ${staleSlices.join(', ')} slice${staleSlices.length > 1 ? 's were' : ' was'} built from an older bridge/nsx.h, and Exact compiles the module against every slice: ${staleSlices.map((t) => `nsx.mjs build <app> --target ${t}`).join('; ')}`);

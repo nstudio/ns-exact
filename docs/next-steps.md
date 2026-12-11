@@ -7,7 +7,7 @@ fastest way to reach the long tail of platform APIs that Exact's roughly 60 pack
 
 - An app's module (`modules/apple/native.ts`, or `native.ios.ts` and `native.macos.ts` with shared files) implements
   Exact's native module in TypeScript: `native.call`, `native.later`, native views and element hatches. It runs on
-  the main thread, on a Hermes runtime made by the Hermes in Exact's executable (`docs/shared-hermes.md`).
+  the main thread, on the module's own copy of the Hermes Exact pins (`docs/shared-hermes.md`).
 - It links through Exact's `modules/apple/*.xcframework` support, so Exact needs no patches. NativeScript takes two
   small patches, and its metadata generator a third (`patches/`).
 - It runs on the iOS Simulator, an iPhone 16 Pro and macOS, development and release builds. `apps/atlas` is the
@@ -98,10 +98,10 @@ Next: record the demo (above), then 6's two questions, now measured:
   startup, as the module runs. Next: rebuild `apps/ab-swift-1` (4 to 5 GB) and diff `footprint`'s categories
   against `apps/ab-ns-1`; nslab's 35 MB is mostly MALLOC_SMALL (15 MB) and untagged VM_ALLOCATE (6.3 MB, the
   Hermes heaps: Exact's and this one).
-- **The second Hermes was about 1.9 MB, now gone** (`docs/shared-hermes.md`). A link map of the phone's `libexact_modules.dylib` (development build,
-  `-Xlinker -map` in `host.ios.link`): the lean VM 1.83 MB and JSI 0.05 MB, against the NativeScript bridge's
-  2.95 MB and the development blob's 4.63 MB (full metadata and bytecode). Sharing Exact's Hermes would save about a
-  third of the stripped 6 MB; trimming the bridge's code is the larger lever, and one that needs nothing from Exact.
+- **The module's Hermes costs about 1.5 MB in a release** (the lean VM; `docs/shared-hermes.md`). A link map
+  of the phone's `libexact_modules.dylib` (development build, `-Xlinker -map` in `host.ios.link`) put the NativeScript
+  bridge at 2.95 MB and the development blob at 4.63 MB (full metadata and bytecode): trimming the bridge's code is
+  the larger lever.
 
 ## Ready to start
 
@@ -111,8 +111,7 @@ Each step below ends with something to drive and check. Before any device or new
 - **A stronger A/B:** five runs per condition of a tuning task with no new view tag (Atlas's haptic signature to a
   description, a wrong sentiment threshold), with equal-length recipes, in TypeScript, Swift and Rust. About 1 to
   1.5M tokens of agent work.
-- **Android:** waits on two changes in Exact (Hermes handed to modules, a module's native library packed into the
-  APK), then NativeScript's JNI backend built for Exact; `docs/shared-hermes.md`, "Android, where it stands".
+- **Android:** NativeScript's JNI backend on the module's own Hermes, its native library from Maven (in progress).
 - **Windows and Linux:** Node-API on the Hermes that runs `@nativescript/windows-napi` and linux-runtime's
   `linux-napi`; the README's "Every platform Exact targets" gives the three ways, in order.
 - **Lower deployment targets:** the bundled libffi is built for iOS 26.4 and macOS 26.0; build it for the oldest
@@ -159,8 +158,8 @@ Exact has about 12,600 lines of Kotlin across its packages, and its Android supp
 larger there.
 
 - NativeScript has a Hermes JSI backend in `NativeScript/ffi/jni/jsi`. It evaluates source in three places
-  (`Engine.cpp`, `global/GlobalHelpers.cpp`, `jsonhelper/JSONObjectHelper.cpp`), which a lean VM cannot do, so those
-  need precompiling.
+  (`Engine.cpp`, `global/GlobalHelpers.cpp`, `jsonhelper/JSONObjectHelper.cpp`), which needs the full VM, or those
+  precompiled for the lean one.
 - Android hatches in Exact are Rust and hand over no platform object, so modules and views are the target.
 
 ## More practical
@@ -178,7 +177,7 @@ Exact tracks its budgets on every commit (`rules/RULES.md`), so these numbers wi
 - Report cold start, memory and binary size with and without the module.
 - Known so far, on the simulator: the module is ready about 43 ms after first pixel with trimmed metadata and about
   165 ms with full metadata. On macOS, the bridge installs in about 10 ms and adds about 9 MB when trimmed.
-- The second copy of Hermes (`libnsxhermes.a`, about 1.9 MB) is gone: `docs/shared-hermes.md`.
+- The module's own Hermes: about 1.5 MB in a release (`docs/shared-hermes.md`).
 - Turn on generated signature dispatch (`NS_GSD_BACKEND_HERMES`, off for now) and measure call speed.
 - The current libffi prebuilts force iOS 26.4. Rebuild them for Exact's iOS 17 floor.
 
