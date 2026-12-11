@@ -9,6 +9,7 @@
 //   bun scripts/nsx.mjs js <app dir> --target ios --serve [--port N]   serve it to a phone, rebuilt on each edit
 //   bun scripts/nsx.mjs package <package dir>      write the package's Swift adapter, apple/NSExactPackage.swift
 // Each app verb takes --target ios-sim|ios|macos (default ios-sim; ios is a device); build and js take --no-check.
+// --target android hands build and check to scripts/nsx-android.mjs.
 // A module is modules/apple/native.ts, or native.ios.ts and native.macos.ts, each importing shared files.
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -33,6 +34,11 @@ if (verb === 'package') {
   process.exit(0);
 }
 const targetName = rest[rest.indexOf('--target') + 1] && rest.includes('--target') ? rest[rest.indexOf('--target') + 1] : 'ios-sim';
+if (targetName === 'android') {
+  if (!['build', 'check'].includes(verb)) throw new Error(`${verb} has no Android form; build and check do (scripts/nsx-android.mjs)`);
+  const args = [resolve(root, 'scripts/nsx-android.mjs'), verb, app, ...rest.filter((a, i) => a !== '--target' && rest[i - 1] !== '--target')];
+  process.exit(spawnSync(process.execPath, args, { stdio: 'inherit' }).status ?? 1);
+}
 const dev = !rest.includes('--release');
 const option = (name) => rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined;
 const outFile = option('--out') && resolve(option('--out'));

@@ -1,0 +1,48 @@
+// Nsdroid: Android APIs reached from TypeScript, run by NativeScript from a Maven AAR: a package's
+// (packages/device-probe) and the app's own module (modules/android/native.ts).
+// NativeScript starts at the first tap, never before first pixel.
+use probe, DeviceProbe from "@ns-exact/device-probe"
+
+shape Facts
+  compat: string
+  notifications: string
+  exact: string
+
+shape Swatch
+  color: string
+  thread: string
+
+component Nsdroid
+  mutation probed as shape DeviceProbe
+  state level = "50"
+  state started = "no"
+  resource facts = appFacts(started) as shape Facts else empty()
+  resource swatch = appSwatch(started) as shape Swatch else empty()
+
+  action run
+    started = "yes"
+    send probed = probe()
+  action moved(value: string)
+    level = value
+
+  view
+    scroll height="100%" padding=20
+      column gap=16 testId="card"
+        text "NativeScript in Exact on Android" role="heading" aria-level=1
+        button press=run testId="probe"
+          text "Start NativeScript"
+        match probed
+          case some(p)
+            text p.model testId="model"
+            text p.system testId="system"
+            text `Battery ${p.battery}% · heap ${p.heap} MB · ${p.engine}` testId="battery"
+            text p.worker testId="worker"
+            text `Level: ${level}` testId="level"
+            ns-level level=level change=moved height=64 aria-label="Level" testId="slider"
+            text facts.compat testId="compat"
+            text `Notifications ${facts.notifications}` testId="notifications"
+            text facts.exact testId="exact"
+            text `later: ${swatch.color} from ${swatch.thread}` testId="swatch"
+            ns-swatch caption=level height=56 aria-label="Swatch" testId="app-view"
+          case none
+            text (pending(probed) ? "Starting NativeScript…" : "NativeScript has not started") testId="idle"
