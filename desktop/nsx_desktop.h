@@ -1,0 +1,88 @@
+// C seam between a painted Exact host (Linux, Windows) and NativeScript's VM, reached through the Rust shim that
+// scripts/nsx-desktop.mjs generates on the app's native slot. One VM serves the process; the app's module and each
+// NativeScript package attach to it as clients. It differs from bridge/nsx.h, the Apple seam, where it must:
+//
+// - The library owns the one thread JavaScript runs on, started by the first nsx_attach. Every entry point may be
+//   called from any thread: nsx_attach, nsx_detach and nsx_call wait for their turn there, nsx_later queues its
+//   turn and returns. Host callbacks are made from that thread.
+// - The module's bytecode comes with the attach that starts the VM.
+// - A painted host places no platform views, so there are no view or element entry points.
+// - Every host callback may be null; the library falls back to its own clock and timers.
+// - The VM carries a Node-API env (nsx_napi_attach), through which NativeScript's Node-API runtimes bind.
+//
+// Each entry into JavaScript is stopped after 100 ms, Exact's budget for a turn: a call then refuses and a later's
+// reply fails.
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef void (*NSXLogFn)(void *ctx, const char *line);
+typedef void (*NSXTopicFn)(void *ctx, const char *topic);
+typedef double (*NSXNowFn)(void *ctx);
+typedef void (*NSXFramesFn)(void *ctx, uint64_t token, int start);
+typedef void (*NSXAfterFn)(void *ctx, uint64_t token, double ms);
+typedef void (*NSXCancelFn)(void *ctx, uint64_t token);
+typedef void (*NSXReplyFn)(void *ctx, uint64_t token, int status, const char *body);
+// kind is ExactDiagnostics' record kind: 1 count (value: by), 2 measure (value: ms), 3 begin (returns the span's
+// token), 4 end (value: that token), 5 publish (text: the value as JSON).
+typedef uint64_t (*NSXDiagFn)(void *ctx, uint32_t kind, const char *name, double value, const char *text);
+
+typedef struct NSXDesktopHost {
+  void *ctx;
+  // Null: the line goes to stderr.
+  NSXLogFn log;
+  // Null: the module's announcements go nowhere.
+  NSXTopicFn changed;
+  // Null: a later's answer goes nowhere.
+  NSXReplyFn reply;
+  // Null: the library's own monotonic clock, in ms since it loaded.
+  NSXNowFn now;
+  // Null (both): the library's own timers on that clock. Given, the host calls nsx_fire_after when one is due.
+  NSXAfterFn after;
+  NSXCancelFn cancel_after;
+  // Null: session.frames is refused with a log line. Given, the host calls nsx_tick each frame.
+  NSXFramesFn frames;
+  // Null: the module's diagnostics are dropped.
+  NSXDiagFn diag;
+  // Nonzero under the agent, whose virtual clock cannot settle past a ticker that never stops.
+  uint32_t agent;
+} NSXDesktopHost;
+
+// `module` is "app" for the app's own module, or a package's name. The attach that starts the VM evaluates
+// `bytecode` (copied; Hermes bytecode of bridge/runtime.ts and the modules); a later attach passes the same bytes
+// or none. Returns 0 with *error set (free with nsx_free) when the VM did not start, the bytecode differs from what
+// runs, or no such module is defined.
+uint64_t nsx_attach(const char *module, const NSXDesktopHost *host, const uint8_t *bytecode, size_t length, char **error);
+void nsx_detach(uint64_t client);
+void nsx_free(char *text);
+
+// Null with *error set on a refusal; otherwise a JSON string to free.
+char *nsx_call(uint64_t client, const char *request, char **error);
+// Answered through the client's `reply` with `token`: status 200 and the answer as JSON, or 500 and a message.
+void nsx_later(uint64_t client, const char *request, uint64_t token);
+
+// For a host that gave `after` and `frames`.
+void nsx_fire_after(uint64_t client, uint64_t token);
+void nsx_tick(uint64_t client, uint64_t token, double now, double seq);
+
+// 1 once the VM has started.
+int nsx_running(void);
+// The calling thread's id, as the library reports threads.
+uint64_t nsx_thread_id(void);
+
+// Node-API over the VM's own Hermes. `fn` runs on the JS thread, inside a handle scope, with the env: when the VM
+// starts, before any module's bytecode runs, or at once (waiting for the JS thread) when it already has. The env
+// lives as long as the VM, which is the process. The library exports the napi_* and node_api_* functions, so a
+// runtime loaded later binds to them.
+struct napi_env__;
+typedef void (*NSXNapiAttachFn)(void *ctx, struct napi_env__ *env);
+void nsx_napi_attach(NSXNapiAttachFn fn, void *ctx);
+
+#ifdef __cplusplus
+}
+#endif

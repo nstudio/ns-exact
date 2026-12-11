@@ -1,0 +1,640 @@
+// NativeScript's VM for a painted Exact host (desktop/nsx_desktop.h): the module's own copy of the Hermes Exact
+// pins, a JS thread the library owns, and a Node-API env over the same runtime (hermes-napi/), with
+// bridge/runtime.ts as the JavaScript side. It binds no platform API itself: a NativeScript runtime that does
+// attaches through nsx_napi_attach.
+#include <hermes/hermes.h>
+#include <jsi/hermes-interfaces.h>
+#include <jsi/instrumentation.h>
+#include <jsi/jsi.h>
+
+#include "c/hermes_napi_c.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <future>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#if defined(_WIN32)
+#define NOMINMAX
+#include <windows.h>
+#include <psapi.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <pthread.h>
+#else
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
+#if defined(_WIN32)
+#define NSX_EXPORT __declspec(dllexport)
+#else
+#define NSX_EXPORT __attribute__((visibility("default")))
+#endif
+
+// Only nsx_* (NSX_EXPORT) and Node-API (by the link) are exported; Hermes and JSI stay hidden, so the library
+// never binds to a Hermes the host executable links, nor that to it.
+#include "nsx_desktop.h"
+
+using namespace facebook;
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+constexpr uint32_t kTurnBudgetMs = 100;
+const Clock::time_point loadedAt = Clock::now();
+
+class OwnedBytes : public jsi::Buffer {
+ public:
+  explicit OwnedBytes(std::vector<uint8_t> bytes) : bytes_(std::move(bytes)) {}
+  size_t size() const override { return bytes_.size(); }
+  const uint8_t *data() const override { return bytes_.data(); }
+
+ private:
+  std::vector<uint8_t> bytes_;
+};
+
+char *dupString(const std::string &text) {
+  char *out = static_cast<char *>(malloc(text.size() + 1));
+  memcpy(out, text.c_str(), text.size() + 1);
+  return out;
+}
+
+uint64_t threadId() {
+#if defined(_WIN32)
+  return GetCurrentThreadId();
+#elif defined(__APPLE__)
+  uint64_t id = 0;
+  pthread_threadid_np(nullptr, &id);
+  return id;
+#else
+  return static_cast<uint64_t>(syscall(SYS_gettid));
+#endif
+}
+
+double residentMB() {
+#if defined(_WIN32)
+  PROCESS_MEMORY_COUNTERS counters;
+  if (!GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof counters)) return 0;
+  return counters.WorkingSetSize / 1048576.0;
+#elif defined(__APPLE__)
+  task_vm_info_data_t info;
+  mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+  if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS) return 0;
+  return info.phys_footprint / 1048576.0;
+#else
+  long pages = 0, resident = 0;
+  FILE *statm = fopen("/proc/self/statm", "r");
+  if (!statm) return 0;
+  int read = fscanf(statm, "%ld %ld", &pages, &resident);
+  fclose(statm);
+  return read == 2 ? resident * static_cast<double>(sysconf(_SC_PAGESIZE)) / 1048576.0 : 0;
+#endif
+}
+
+double msSince(Clock::time_point from) { return std::chrono::duration<double, std::milli>(Clock::now() - from).count(); }
+
+// The JS thread's loop: tasks first, then due timers. Guarded by `mu`. Never destroyed: the detached JS thread
+// may still wait on them while the process exits.
+struct Timer {
+  uint64_t client;
+  uint64_t token;
+};
+std::mutex &mu = *new std::mutex;
+std::condition_variable &wake = *new std::condition_variable;
+std::deque<std::function<void()>> &tasks = *new std::deque<std::function<void()>>;
+std::multimap<Clock::time_point, Timer> &timers = *new std::multimap<Clock::time_point, Timer>;
+bool loopStarted = false;
+thread_local bool onJsThread = false;
+std::atomic<bool> running{false};
+
+void fireTimer(const Timer &timer);
+
+void loop() {
+  onJsThread = true;
+  std::unique_lock<std::mutex> lock(mu);
+  for (;;) {
+    if (!tasks.empty()) {
+      auto task = std::move(tasks.front());
+      tasks.pop_front();
+      lock.unlock();
+      task();
+      lock.lock();
+    } else if (!timers.empty() && timers.begin()->first <= Clock::now()) {
+      Timer timer = timers.begin()->second;
+      timers.erase(timers.begin());
+      lock.unlock();
+      fireTimer(timer);
+      lock.lock();
+    } else if (timers.empty()) {
+      wake.wait(lock);
+    } else {
+      wake.wait_until(lock, timers.begin()->first);
+    }
+  }
+}
+
+void post(std::function<void()> task) {
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    if (!loopStarted) {
+      loopStarted = true;
+      std::thread(loop).detach();
+    }
+    tasks.push_back(std::move(task));
+  }
+  wake.notify_one();
+}
+
+// Runs fn on the JS thread and waits for it; on the JS thread itself, runs it at once.
+template <typename T>
+T onJs(std::function<T()> fn) {
+  if (onJsThread) return fn();
+  auto task = std::make_shared<std::packaged_task<T()>>(std::move(fn));
+  auto result = task->get_future();
+  post([task] { (*task)(); });
+  return result.get();
+}
+
+struct NapiAttach {
+  NSXNapiAttachFn fn;
+  void *ctx;
+};
+
+// Registered before the VM started; static-initialization order makes these function-local.
+std::mutex &napiMu() {
+  static std::mutex m;
+  return m;
+}
+std::vector<NapiAttach> &napiPending() {
+  static std::vector<NapiAttach> pending;
+  return pending;
+}
+// Set, under napiMu, once the env exists and the pending attaches are taken: a later attach runs on the JS thread.
+bool napiOpen = false;
+
+struct VM {
+  std::unique_ptr<facebook::hermes::HermesRuntime> rt;
+  napi_env env = nullptr;
+  hermes_napi_host napiHost{};
+  std::shared_ptr<OwnedBytes> bytecode;
+  std::map<uint64_t, NSXDesktopHost> clients;
+  uint64_t nextClient = 1;
+  // Whose turn is running: console output from JavaScript goes to its log.
+  uint64_t current = 0;
+  // Turns entered and not yet left: only the outermost runs under the budget.
+  int depth = 0;
+  std::string startError;
+  // What starting cost, logged once to the first client.
+  std::string startCost;
+};
+
+// The bridge caches JSI values it never releases, so the VM lives for the process. JS thread only.
+VM *vm = nullptr;
+
+// A detached client's host is gone: what JavaScript still sends it (a late reply) is dropped, never sent to another.
+const NSXDesktopHost *hostFor(uint64_t client) {
+  auto found = vm->clients.find(client);
+  return found != vm->clients.end() ? &found->second : nullptr;
+}
+
+// Log lines with no client of their own (Node-API turns, the runtime's own) go to the first client's log.
+const NSXDesktopHost *logHost(uint64_t client) {
+  if (const NSXDesktopHost *host = hostFor(client)) return host;
+  return vm->clients.empty() ? nullptr : &vm->clients.begin()->second;
+}
+
+void logLine(const NSXDesktopHost *host, const std::string &line) {
+  if (host && host->log) host->log(host->ctx, line.c_str());
+  else fprintf(stderr, "[ns] %s\n", line.c_str());
+}
+
+void report(const std::string &message) { logLine(vm ? logHost(vm->current) : nullptr, message); }
+
+jsi::Object seam() { return vm->rt->global().getPropertyAsObject(*vm->rt, "__nsx"); }
+
+// Hermes raises its timeout as an error no JavaScript can catch; say what stopped it.
+std::string explained(const std::string &message) {
+  if (message.find("timed out") == std::string::npos) return message;
+  return "TimeoutError: native.ts ran longer than " + std::to_string(kTurnBudgetMs) +
+         " ms in one turn and was stopped; move long work into a Promise that native code settles";
+}
+
+// One turn of JavaScript on the JS thread. The outermost turn runs under the budget (unless `budget` is false) and
+// is followed by microtasks and the finalizers Node-API queued; a nested turn (a host callback calling back in)
+// runs inside it, so microtasks never run in the middle of synchronous JavaScript.
+template <typename Fn>
+bool guarded(uint64_t client, char **error, Fn &&fn, bool budget = true) {
+  if (!vm || !vm->rt) {
+    if (error) *error = dupString("NativeScript is not running");
+    return false;
+  }
+  uint64_t outer = vm->current;
+  bool outermost = vm->depth++ == 0;
+  budget = budget && outermost;
+  vm->current = client;
+  bool ok = false;
+  if (budget) vm->rt->watchTimeLimit(kTurnBudgetMs);
+  auto started = Clock::now();
+  try {
+    fn();
+    ok = true;
+  } catch (const jsi::JSError &e) {
+    std::string message = explained(e.getMessage() + "\n" + e.getStack());
+    if (error) *error = dupString(message); else report(message);
+  } catch (const std::exception &e) {
+    std::string message = explained(e.what());
+    if (error) *error = dupString(message); else report(message);
+  }
+  if (budget) {
+    vm->rt->unwatchTimeLimit();
+    double ms = msSince(started);
+    if (ms >= kTurnBudgetMs) {
+      try {
+        seam().getPropertyAsFunction(*vm->rt, "breakCheck").call(*vm->rt);
+      } catch (const std::exception &) {
+      }
+      if (ok) report("native.ts ran " + std::to_string(static_cast<int>(ms)) + " ms, over its " + std::to_string(kTurnBudgetMs) +
+                     " ms budget, in native calls Hermes cannot stop");
+    }
+  }
+  if (outermost) {
+    try {
+      vm->rt->drainMicrotasks();
+    } catch (const std::exception &e) {
+      report(e.what());
+    }
+    if (vm->env) hermes_napi_c_drain_finalizers(vm->env);
+  }
+  vm->current = outer;
+  vm->depth--;
+  return ok;
+}
+
+void fireTimer(const Timer &timer) {
+  if (!vm || !vm->rt || !vm->clients.count(timer.client)) return;
+  guarded(timer.client, nullptr, [&] {
+    seam().getPropertyAsFunction(*vm->rt, "fireAfter").call(*vm->rt, static_cast<double>(timer.client), static_cast<double>(timer.token));
+  });
+}
+
+jsi::Value str(jsi::Runtime &rt, const char *text) { return jsi::String::createFromUtf8(rt, text ? text : ""); }
+std::string text(jsi::Runtime &rt, const jsi::Value &v) { return v.isString() ? v.getString(rt).utf8(rt) : std::string(); }
+double real(const jsi::Value &v) {
+  double d = v.isNumber() ? v.getNumber() : 0;
+  return d == d ? d : 0;
+}
+uint64_t number(const jsi::Value &v) {
+  double d = real(v);
+  return d > 0 && d < 18446744073709549568.0 ? static_cast<uint64_t>(d) : 0;
+}
+bool truthy(const jsi::Value &v) { return v.isBool() ? v.getBool() : real(v) != 0; }
+
+constexpr size_t kHostArgs = 5;
+
+// Every host function takes the client first; missing arguments read as undefined.
+template <typename Fn>
+void hostFn(jsi::Runtime &rt, jsi::Object &target, const char *name, Fn fn) {
+  target.setProperty(rt, name, jsi::Function::createFromHostFunction(
+      rt, jsi::PropNameID::forAscii(rt, name), 0,
+      [fn](jsi::Runtime &r, const jsi::Value &, const jsi::Value *args, size_t count) -> jsi::Value {
+        jsi::Value a[kHostArgs];
+        for (size_t i = 0; i < kHostArgs && i < count; i++) a[i] = jsi::Value(r, args[i]);
+        const NSXDesktopHost *host = hostFor(number(a[0]));
+        if (!host) return jsi::Value::undefined();
+        return fn(r, *host, number(a[0]), static_cast<const jsi::Value *>(a));
+      }));
+}
+
+void installHost() {
+  jsi::Runtime &rt = *vm->rt;
+  jsi::Object host(rt);
+  hostFn(rt, host, "log", [](jsi::Runtime &r, const NSXDesktopHost &h, uint64_t, const jsi::Value *a) {
+    logLine(&h, text(r, a[1]));
+    return jsi::Value::undefined();
+  });
+  hostFn(rt, host, "changed", [](jsi::Runtime &r, const NSXDesktopHost &h, uint64_t, const jsi::Value *a) {
+    if (h.changed) h.changed(h.ctx, text(r, a[1]).c_str());
+    return jsi::Value::undefined();
+  });
+  hostFn(rt, host, "now", [](jsi::Runtime &, const NSXDesktopHost &h, uint64_t, const jsi::Value *) {
+    return jsi::Value(h.now ? h.now(h.ctx) : msSince(loadedAt));
+  });
+  hostFn(rt, host, "frames", [](jsi::Runtime &, const NSXDesktopHost &h, uint64_t, const jsi::Value *a) {
+    if (h.frames) h.frames(h.ctx, number(a[1]), truthy(a[2]) ? 1 : 0);
+    else if (truthy(a[2])) report("session.frames: this host gives a module no frame clock");
+    return jsi::Value::undefined();
+  });
+  hostFn(rt, host, "after", [](jsi::Runtime &, const NSXDesktopHost &h, uint64_t client, const jsi::Value *a) {
+    if (h.after) {
+      h.after(h.ctx, number(a[1]), real(a[2]));
+      return jsi::Value::undefined();
+    }
+    double ms = std::min(std::max(real(a[2]), 0.0), 2147483647.0);
+    auto due = Clock::now() + std::chrono::microseconds(static_cast<int64_t>(ms * 1000));
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      timers.emplace(due, Timer{client, number(a[1])});
+    }
+    wake.notify_one();
+    return jsi::Value::undefined();
+  });
+  hostFn(rt, host, "cancelAfter", [](jsi::Runtime &, const NSXDesktopHost &h, uint64_t client, const jsi::Value *a) {
+    if (h.cancel_after) {
+      h.cancel_after(h.ctx, number(a[1]));
+      return jsi::Value::undefined();
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    for (auto it = timers.begin(); it != timers.end();) {
+      if (it->second.client == client && it->second.token == number(a[1])) it = timers.erase(it);
+      else ++it;
+    }
+    return jsi::Value::undefined();
+  });
+  hostFn(rt, host, "reply", [](jsi::Runtime &r, const NSXDesktopHost &h, uint64_t, const jsi::Value *a) {
+    if (h.reply) h.reply(h.ctx, number(a[1]), static_cast<int>(number(a[2])), text(r, a[3]).c_str());
+    return jsi::Value::undefined();
+  });
+  // A painted host places no platform views, so a module's view events and element actions go nowhere.
+  hostFn(rt, host, "event", [](jsi::Runtime &, const NSXDesktopHost &, uint64_t, const jsi::Value *) { return jsi::Value::undefined(); });
+  hostFn(rt, host, "act", [](jsi::Runtime &, const NSXDesktopHost &, uint64_t, const jsi::Value *) { return jsi::Value::undefined(); });
+  hostFn(rt, host, "diag", [](jsi::Runtime &r, const NSXDesktopHost &h, uint64_t, const jsi::Value *a) {
+    if (!h.diag) return jsi::Value(0);
+    return jsi::Value(static_cast<double>(h.diag(h.ctx, static_cast<uint32_t>(number(a[1])), text(r, a[2]).c_str(), real(a[3]),
+                                                  text(r, a[4]).c_str())));
+  });
+  rt.global().setProperty(rt, "__nsxHost", host);
+}
+
+// A JavaScript error inside a Node-API call stays pending on the env, not thrown: report and clear it, so it
+// never surfaces in the next, unrelated call.
+void reportNapiException() {
+  bool pending = false;
+  if (!vm->env || napi_is_exception_pending(vm->env, &pending) != napi_ok || !pending) return;
+  napi_value exception = nullptr;
+  napi_get_and_clear_last_exception(vm->env, &exception);
+  std::string message = "Node-API: uncaught exception";
+  napi_value text = nullptr;
+  size_t length = 0;
+  if (exception && napi_coerce_to_string(vm->env, exception, &text) == napi_ok &&
+      napi_get_value_string_utf8(vm->env, text, nullptr, 0, &length) == napi_ok) {
+    std::string value(length, '\0');
+    napi_get_value_string_utf8(vm->env, text, value.data(), length + 1, &length);
+    message += ": " + explained(value);
+  }
+  report(message);
+}
+
+// A turn on behalf of Node-API: its env's handle scope around it, and its pending exception reported after.
+template <typename Fn>
+void napiTurn(Fn &&fn, bool budget = true) {
+  if (!vm || !vm->rt || !vm->env) return;
+  napi_handle_scope scope = nullptr;
+  napi_open_handle_scope(vm->env, &scope);
+  guarded(0, nullptr, [&] {
+    fn();
+    reportNapiException();
+  }, budget);
+  if (scope) napi_close_handle_scope(vm->env, scope);
+}
+
+// Node-API's event loop is the JS thread's: a task is a turn there, and async work runs on a thread of its own
+// whose completion is a turn.
+void napiPostTask(void *, void *data, void (*callback)(void *)) {
+  post([data, callback] { napiTurn([&] { callback(data); }); });
+}
+
+void napiPostWork(void *, void *data, void (*execute)(void *), void (*complete)(void *, napi_status)) {
+  std::thread([data, execute, complete] {
+    execute(data);
+    post([data, complete] { napiTurn([&] { complete(data, napi_ok); }); });
+  }).detach();
+}
+
+bool napiCancelWork(void *, void *) { return false; }
+
+void napiFatal(void *, napi_env, napi_value) { report("Node-API: napi_fatal_exception"); }
+
+// A runtime's own setup is not a module's turn: it runs without the budget.
+void runNapiAttach(const NapiAttach &attach) {
+  napiTurn([&] { attach.fn(attach.ctx, vm->env); }, false);
+}
+
+std::unique_ptr<facebook::hermes::HermesRuntime> makeRuntime() {
+  auto gc = ::hermes::vm::GCConfig::Builder().withMaxHeapSize(64 << 20).build();
+  auto config = ::hermes::vm::RuntimeConfig::Builder().withEnableEval(false).withMicrotaskQueue(true).withGCConfig(gc).build();
+  return facebook::hermes::makeHermesRuntime(config);
+}
+
+// After a failed start: the env shuts down before the Runtime it points into is destroyed, and is deleted after.
+void stopped() {
+  if (vm->env) hermes_napi_c_shutdown_env(vm->env);
+  vm->rt.reset();
+  if (vm->env) hermes_napi_c_delete_env(vm->env);
+  vm->env = nullptr;
+}
+
+// JS thread only. Makes the VM and its Node-API env, runs what attached to the env, then evaluates `bytes`.
+bool start(std::shared_ptr<OwnedBytes> bytes, std::string &error) {
+  if (vm) {
+    if (!vm->rt) error = vm->startError;
+    return vm->rt != nullptr;
+  }
+  if (!bytes) {
+    error = "no module bytecode: the attach that starts NativeScript passes it";
+    return false;
+  }
+  vm = new VM();
+  vm->bytecode = bytes;
+  double mark = residentMB();
+  auto began = Clock::now();
+  auto step = [&](const char *name) {
+    double now = residentMB();
+    char line[160];
+    snprintf(line, sizeof line, "%s%s +%.1f MB %.1f ms", vm->startCost.empty() ? "NativeScript start: " : ", ", name, now - mark, msSince(began));
+    vm->startCost += line;
+    mark = now;
+    began = Clock::now();
+  };
+  try {
+    vm->rt = makeRuntime();
+    step("vm");
+    auto *hermes = jsi::castInterface<facebook::hermes::IHermes>(vm->rt.get());
+    vm->napiHost.post_task = napiPostTask;
+    vm->napiHost.post_work = napiPostWork;
+    vm->napiHost.cancel_work = napiCancelWork;
+    vm->napiHost.fatal_exception = napiFatal;
+    vm->env = hermes ? hermes_napi_c_create_env(hermes->getVMRuntimeUnsafe(), &vm->napiHost) : nullptr;
+    if (!vm->env) throw std::runtime_error("no Node-API env over the module's Hermes");
+    std::vector<NapiAttach> attached;
+    {
+      std::lock_guard<std::mutex> lock(napiMu());
+      attached.swap(napiPending());
+      napiOpen = true;
+    }
+    for (const auto &a : attached) runNapiAttach(a);
+    step("node-api");
+    installHost();
+    vm->rt->evaluateJavaScript(bytes, "native.hbc");
+    vm->rt->drainMicrotasks();
+    vm->rt->instrumentation().collectGarbage("nsx modules");
+    step("modules");
+    char tail[120];
+    snprintf(tail, sizeof tail, " (%zu bytes of bytecode, on thread %llu)", bytes->size(), static_cast<unsigned long long>(threadId()));
+    vm->startCost += tail;
+  } catch (const jsi::JSError &e) {
+    vm->startError = e.getMessage() + "\n" + e.getStack();
+    stopped();
+    error = vm->startError;
+    return false;
+  } catch (const std::exception &e) {
+    vm->startError = e.what();
+    stopped();
+    error = vm->startError;
+    return false;
+  }
+  running = true;
+  return true;
+}
+
+bool sameBytes(const OwnedBytes &a, const uint8_t *b, size_t length) { return a.size() == length && memcmp(a.data(), b, length) == 0; }
+
+}  // namespace
+
+extern "C" {
+
+NSX_EXPORT uint64_t nsx_attach(const char *module, const NSXDesktopHost *host, const uint8_t *bytecode, size_t length, char **error) {
+  std::string name = module ? module : "";
+  NSXDesktopHost copy = host ? *host : NSXDesktopHost{};
+  // Copied on the caller's thread: the bytes need not outlive this call.
+  std::shared_ptr<OwnedBytes> bytes;
+  if (bytecode && length && !running) bytes = std::make_shared<OwnedBytes>(std::vector<uint8_t>(bytecode, bytecode + length));
+  return onJs<uint64_t>([&]() -> uint64_t {
+    std::string why;
+    if (!start(bytes, why)) {
+      if (error) *error = dupString("NativeScript did not start: " + why);
+      return 0;
+    }
+    if (bytecode && length && !sameBytes(*vm->bytecode, bytecode, length)) {
+      if (error) *error = dupString("nsx_attach: other bytecode already runs in this process; one bundle serves every module");
+      return 0;
+    }
+    uint64_t client = vm->nextClient++;
+    vm->clients[client] = copy;
+    bool ok = guarded(client, error, [&] {
+      jsi::Runtime &rt = *vm->rt;
+      seam().getPropertyAsFunction(rt, "attach").call(rt, static_cast<double>(client), str(rt, name.c_str()), copy.agent != 0);
+    });
+    if (!ok) {
+      vm->clients.erase(client);
+      return 0;
+    }
+    if (!vm->startCost.empty()) {
+      logLine(&copy, vm->startCost);
+      vm->startCost.clear();
+    }
+    return client;
+  });
+}
+
+NSX_EXPORT void nsx_detach(uint64_t client) {
+  onJs<int>([&] {
+    if (!vm || !vm->rt || !vm->clients.count(client)) return 0;
+    guarded(client, nullptr, [&] {
+      seam().getPropertyAsFunction(*vm->rt, "detach").call(*vm->rt, static_cast<double>(client));
+    });
+    vm->clients.erase(client);
+    std::lock_guard<std::mutex> lock(mu);
+    for (auto it = timers.begin(); it != timers.end();) {
+      if (it->second.client == client) it = timers.erase(it);
+      else ++it;
+    }
+    return 0;
+  });
+}
+
+NSX_EXPORT void nsx_free(char *text) { free(text); }
+
+NSX_EXPORT char *nsx_call(uint64_t client, const char *request, char **error) {
+  std::string body = request ? request : "";
+  return onJs<char *>([&]() -> char * {
+    if (!vm || !vm->rt || !vm->clients.count(client)) {
+      if (error) *error = dupString("no NativeScript client " + std::to_string(client));
+      return nullptr;
+    }
+    char *out = nullptr;
+    guarded(client, error, [&] {
+      jsi::Runtime &rt = *vm->rt;
+      auto result = seam().getPropertyAsFunction(rt, "call").call(rt, static_cast<double>(client), str(rt, body.c_str()));
+      out = dupString(result.isString() ? result.getString(rt).utf8(rt) : "{}");
+    });
+    return out;
+  });
+}
+
+NSX_EXPORT void nsx_later(uint64_t client, const char *request, uint64_t token) {
+  std::string body = request ? request : "";
+  post([client, body, token] {
+    if (!vm || !vm->rt || !vm->clients.count(client)) return;
+    char *error = nullptr;
+    bool ok = guarded(client, &error, [&] {
+      jsi::Runtime &rt = *vm->rt;
+      seam().getPropertyAsFunction(rt, "later").call(rt, static_cast<double>(client), str(rt, body.c_str()), static_cast<double>(token));
+    });
+    // The runtime's own catch answers ordinary errors; this is the turn stopped outside it.
+    if (!ok) {
+      std::string message = error ? error : "native.later failed";
+      free(error);
+      report(message);
+      const NSXDesktopHost *host = hostFor(client);
+      if (host && host->reply) host->reply(host->ctx, token, 500, message.c_str());
+    }
+  });
+}
+
+NSX_EXPORT void nsx_fire_after(uint64_t client, uint64_t token) {
+  post([client, token] { fireTimer(Timer{client, token}); });
+}
+
+NSX_EXPORT void nsx_tick(uint64_t client, uint64_t token, double now, double seq) {
+  post([client, token, now, seq] {
+    if (!vm || !vm->rt || !vm->clients.count(client)) return;
+    guarded(client, nullptr, [&] {
+      seam().getPropertyAsFunction(*vm->rt, "tick").call(*vm->rt, static_cast<double>(client), static_cast<double>(token), now, seq);
+    });
+  });
+}
+
+NSX_EXPORT int nsx_running(void) { return running ? 1 : 0; }
+
+NSX_EXPORT uint64_t nsx_thread_id(void) { return threadId(); }
+
+NSX_EXPORT void nsx_napi_attach(NSXNapiAttachFn fn, void *ctx) {
+  if (!fn) return;
+  {
+    std::lock_guard<std::mutex> lock(napiMu());
+    if (!napiOpen) {
+      napiPending().push_back({fn, ctx});
+      return;
+    }
+  }
+  onJs<int>([&] {
+    runNapiAttach({fn, ctx});
+    return 0;
+  });
+}
+
+}  // extern "C"

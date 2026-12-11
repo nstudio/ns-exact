@@ -1,0 +1,6 @@
+{
+  "name": "@ns-exact/seam-package",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The seam test's NativeScript package: a Linux implementation in TypeScript, reached through the app's generated shim."
+}

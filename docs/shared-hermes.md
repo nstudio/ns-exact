@@ -43,5 +43,7 @@ in Hermes commit or bytecode version.
 ## Windows and Linux
 
 Exact's Hermes bundles carry no Node-API (no `napi_*` or `jsr_*` symbol in `libhermesvm*.a`, no `js_native_api.h`),
-which NativeScript's Windows and Linux backends bind through. The module there needs a Hermes built with Node-API,
-or a JSI build of those backends.
+which NativeScript's Windows and Linux backends bind through. The module's library there links `hermes-napi/`
+beside the bundle's VM: Meta's Node-API for Hermes, ported to this release with no change to Hermes, compiled
+against the source the bundle was built from (`scripts/build-hermes-napi.mjs` checks that a `hermesc` built from it
+writes the bundle's `hermesc`'s bytes).

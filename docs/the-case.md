@@ -121,7 +121,8 @@ metadata the bundle names.
   remains the answer, and the two sit side by side.
 - **Android, Windows and Linux are not done.** Android waits on two changes in Exact (handing modules its Hermes,
   packing a module's native library into the APK), then NativeScript's JNI backend built for Exact. Windows and
-  Linux bind through Node-API, which Exact's Hermes does not include (`docs/shared-hermes.md`).
+  Linux bind through Node-API, which Exact's Hermes does not include; `hermes-napi/` adds it to the module's copy
+  (`docs/shared-hermes.md`), and no runtime runs on it yet.
 - **The main thread and its budget.** Every entry runs on the main thread and is stopped after 100 ms; a native
   call that blocks cannot be stopped, only reported. Long work belongs in a Promise a completion handler settles.
 - **An error in a native callback aborts the app.** One thrown in a target-action or a completion handler, outside

@@ -1,20 +1,21 @@
-// Spike 0: a NativeScript module on Exact's Rust native slot, driven headless through the Linux host the way
-// vendor/exact/packages/fixtures/vault/test/linux.mjs drives @fixture/vault. On a Mac the Linux host is built for the
-// Mac's own target and links the library's macOS framework.
+// The seam test: NativeScript on Exact's Rust native slot through the package scripts/nsx-desktop.mjs generates,
+// driven headless through the Linux host the way vendor/exact/packages/fixtures/vault/test/linux.mjs drives
+// @fixture/vault. On a Mac the Linux host is built for the Mac's own target and links the library's macOS framework.
 //
-// - build.mjs builds the package: the module's bytecode beside the shim, the stand-in library declared by SHA-256.
-// - An app `exact new` made, its view fixture/, depends on the package by file: and is built with `exact.mjs linux`.
-// - The drive checks: no runtime before the first call; a sync call inside the budget, and one past it refused;
-//   a later settled from a worker thread through the library's JS thread; bytecode, not source; an announced topic
-//   asking the watching answer again.
+// - An app `exact new` made gets fixture/ (app.contract, app.ts, modules/linux/native.ts) and depends on package/,
+//   a NativeScript package with a Linux implementation in TypeScript.
+// - `nsx.mjs build --target linux --probe` writes and installs the shim package; `exact.mjs linux` builds the host.
+// - The drive checks: no runtime before the first call; a sync call inside the budget, and one past it refused; a
+//   later settled from a worker thread through Node-API, back on the library's JS thread; bytecode, not source; an
+//   announced topic asking the watching answer again; a package reached through the same shim.
 //
-// usage: bun spike/linux-seam/run.mjs <dir>   (a directory a run made is reused, its app built again)
+// usage: bun desktop/test/run.mjs [<dir>]   (a directory a run made is reused, its app built again)
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 const here = import.meta.dir, root = resolve(here, '../..'), exact = join(root, 'vendor/exact');
-const dir = resolve(process.argv[2] ?? join(here, 'out'));
+const dir = resolve(process.argv[2] ?? join(root, '.gen/desktop-test'));
 const run = (cmd, args, cwd) => {
   const r = spawnSync(cmd, args, { cwd, encoding: 'utf8', maxBuffer: 1 << 28 });
   if (r.status !== 0) throw new Error(`${cmd} ${args.join(' ')} (exit ${r.status}):\n${r.stdout}\n${r.stderr}`);
@@ -23,15 +24,15 @@ const run = (cmd, args, cwd) => {
 const timings = {};
 const timed = (name, fn) => { const t = performance.now(); const r = fn(); timings[name] = Math.round(performance.now() - t); return r; };
 
-const pkg = timed('package', () => run('bun', [join(here, 'build.mjs'), join(dir, 'build')], root).trim());
+mkdirSync(dir, { recursive: true });
 const app = join(dir, 'nsfixture');
 if (!existsSync(join(app, 'app.json'))) run('bun', [join(exact, 'scripts/exact.mjs'), 'new', app], exact);
-for (const f of ['app.contract', 'app.ts']) cpSync(join(here, 'fixture', f), join(app, f));
+cpSync(join(here, 'fixture'), app, { recursive: true });
 rmSync(join(app, 'app.test.contract'), { force: true });
 const manifest = JSON.parse(readFileSync(join(app, 'package.json'), 'utf8'));
-manifest.dependencies = { ...manifest.dependencies, '@ns-exact/linux-seam': `file:${pkg}` };
-writeFileSync(join(app, 'package.json'), JSON.stringify(manifest, null, 2));
-run('bun', ['install'], app);
+manifest.dependencies = { ...manifest.dependencies, '@ns-exact/seam-package': `file:${join(here, 'package')}` };
+writeFileSync(join(app, 'package.json'), JSON.stringify(manifest, null, 2) + '\n');
+timed('package', () => run('bun', [join(root, 'scripts/nsx.mjs'), 'build', app, '--target', 'linux', '--probe'], root));
 const binary = timed('linux', () => run('bun', ['exact.mjs', 'linux'], app).trim().split('\n').at(-2));
 
 let failed = 0;
@@ -41,7 +42,7 @@ const check = (name, ok, detail) => {
 };
 check('the build carries the library beside the executable', existsSync(join(binary, '..', 'nsx.framework/Versions/A/nsx')) || existsSync(join(binary, '..', 'libnsx.so')), binary);
 
-const STEPS = ['probe', 'count', 'spin', 'work', 'bump', 'tick'];
+const STEPS = ['probe', 'count', 'spin', 'work', 'bump', 'tick', 'package'];
 const ops = ['clock settle', 'tree', ...STEPS.flatMap((id) => [`tap ${id}`, 'clock settle', 'tree']),
   'clock until state resources.counter.text == "count 2" within 3000', 'tree'];
 const out = timed('drive', () => run('bun', ['exact.mjs', 'agent', 'linux', '--reset-storage', '--json', ...ops], app))
@@ -52,15 +53,17 @@ const parsed = (t) => { try { return JSON.parse(t); } catch { return null; } };
 for (const [id, t] of Object.entries(answers)) console.log(`     ${id}: ${t}`);
 console.log(`     counter before: ${text(out[1], 'counter')}, after: ${text(out.at(-1), 'counter')}`);
 
-const probe = parsed(answers.probe), count = parsed(answers.count), work = parsed(answers.work);
+const probe = parsed(answers.probe), count = parsed(answers.count), work = parsed(answers.work), pkg = parsed(answers.package);
 check('nothing started the runtime before the first call', text(out[1], 'counter') === 'not started' && probe?.shim?.runningBefore === false, answers.probe);
-check('the first call started it, its cost logged', probe?.shim?.logs?.some((l) => l.startsWith('NativeScript stand-in start')), JSON.stringify(probe?.shim?.logs));
+check('the first call started it, its cost logged', probe?.shim?.logs?.some((l) => l.startsWith('NativeScript start: vm')), JSON.stringify(probe?.shim?.logs));
 check('the module ran from bytecode', probe?.compiled === true && probe?.from === 'native.ts', answers.probe);
 check('a sync call ran on the library\'s JS thread while the source thread waited, within the budget',
   probe && probe.jsThread !== probe.shim.callThread && count?.shim?.ms < 100, `${answers.probe} ${answers.count}`);
 check('a call past the 100 ms budget is stopped and refused', answers.spin.startsWith('refused: TimeoutError'), answers.spin);
-check('a later settled from a worker thread, re-entering the JS thread, replied from it',
+check('a later settled from a worker thread through a Node-API thread-safe function, re-entering the JS thread, replied from it',
   work && work.workerThread !== work.jsThread && work.shim.replyThread === work.jsThread && work.shim.laterThread !== work.jsThread, answers.work);
 check('an announced topic asked the watching answer again (changes())', text(out.at(-1), 'counter') === 'count 2', text(out.at(-1), 'counter'));
+check('a package\'s Linux implementation answered through the same shim, on the same JS thread',
+  pkg?.echoed === 'from app.ts' && pkg?.jsThread === probe?.jsThread, answers.package);
 console.log(JSON.stringify({ timings, probeMs: probe?.shim?.ms, countMs: count?.shim?.ms, workMs: work?.shim?.ms }));
 process.exit(failed ? 1 : 0);

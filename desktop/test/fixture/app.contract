@@ -1,5 +1,5 @@
-// The spike's fixture: each press asks the NativeScript module through the package's shim, and
-// `counter` reads the module's count, asked again when the module announces `ns`.
+// The seam test's app: each press asks NativeScript through the generated shim (the app's module, or a
+// package with "nsx:package"), and `counter` reads the module's count, asked again when the module announces `ns`.
 shape Answer
   text: string
 
@@ -22,6 +22,8 @@ component Fixture
         text "Bump from a worker"
       button press=ask("tick", "20") testId="tick"
         text "Bump from a timer"
+      button press=ask("package", "0") testId="package"
+        text "Ask the package"
       text counter.text testId="counter"
       match last
         case some(answer)

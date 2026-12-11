@@ -115,8 +115,17 @@ Each step below ends with something to drive and check. Before any device or new
   `apps/nsdroid` runs in development and production APKs). `bun scripts/nsx.mjs build <app> --target android --exact`
   writes the bundle, the app's metadata and `NSExactNames.kt` into `modules/android`, then runs Exact's build. Next:
   publish `org.nativescript.exact:runtime` to Maven Central, which retires `scripts/maven-dev.mjs`.
-- **Windows and Linux:** Node-API on the Hermes that runs `@nativescript/windows-napi` and linux-runtime's
-  `linux-napi`; the README's "Every platform Exact targets" gives the three ways, in order.
+- **Linux, then Windows.** In place, verified on a Mac: Node-API on the Hermes Exact pins, no Hermes patch
+  (`hermes-napi/`, all 1056 upstream unit tests on the bundle's VM); the painted hosts' seam (`desktop/`), a VM on a
+  JS thread of its own with a Node-API env; and `nsx.mjs build <app> --target linux`, which generates the one package
+  an app's single native slot takes, carrying the app's module and every NativeScript package. `desktop/test/run.mjs`
+  drives it through Exact's Linux host built for the Mac (9 checks). Next, on a Linux machine (x86_64 and aarch64):
+  `bun scripts/build-hermes-napi.mjs`, then the seam test, which builds `libnsx.so` (the version script, ICU and
+  `-Bsymbolic` are untried); then linux-runtime's `linux-napi` attached through `nsx_napi_attach`, its global-object
+  Proxy reworked in the runtime, and typings for `nsx.mjs check`. A package reached from Contract by name, as on
+  Apple, would need a Rust adapter per package as each package's Linux implementation, forwarding to the same
+  library. Windows waits on Exact linking a package's library for Windows targets (`libraryFor` refuses them); the
+  module dir there is `modules/windows`, else `modules/linux`.
 - **Lower deployment targets:** the bundled libffi is built for iOS 26.4 and macOS 26.0; build it for the oldest
   targets Exact supports.
 - **Where the memory goes:** rebuild `apps/ab-swift-1` and `apps/ab-ns-1` for the simulator, launch each, and diff
