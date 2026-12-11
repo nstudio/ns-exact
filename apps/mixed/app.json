@@ -1,5 +1,5 @@
 {
-  "$schema": "../../vendor/exact/scripts/app.schema.json",
+  "$schema": ".exact/checkout/scripts/app.schema.json",
   "name": "Mixed",
   "short_name": "Mixed",
   "id": "com.example.mixed-507363",

@@ -2,8 +2,10 @@
 // into the package with its class and package names filled in.
 //
 // Exact compiles each package as a Swift module of its own, which cannot import the bridge's
-// C header, so the entry points are declared here. Every parameter is a pointer, an integer
-// or a C function pointer, which Swift passes as C does.
+// C header, and links it against its package seam alone, so the bridge's entry points are looked up
+// at run time in the app's modules library, which carries NSExact.xcframework and is already loaded
+// when a package is. Every parameter is a pointer, an integer or a C function pointer, which Swift
+// passes as C does.
 import ExactPackage
 import Foundation
 #if os(macOS)
@@ -15,29 +17,36 @@ import UIKit
 private typealias Text = UnsafePointer<CChar>?
 private typealias ErrorOut = UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
 
-@_silgen_name("nsx_attach_flat")
-private func nsxAttach(_ module: UnsafePointer<CChar>, _ ctx: UnsafeMutableRawPointer?,
-                       _ log: @convention(c) (UnsafeMutableRawPointer?, Text) -> Void,
-                       _ changed: @convention(c) (UnsafeMutableRawPointer?, Text) -> Void,
-                       _ now: @convention(c) (UnsafeMutableRawPointer?) -> Double,
-                       _ frames: @convention(c) (UnsafeMutableRawPointer?, UInt64, Int32) -> Void,
-                       _ after: @convention(c) (UnsafeMutableRawPointer?, UInt64, Double) -> Void,
-                       _ cancel: @convention(c) (UnsafeMutableRawPointer?, UInt64) -> Void,
-                       _ reply: @convention(c) (UnsafeMutableRawPointer?, UInt64, Int32, Text) -> Void,
-                       _ event: @convention(c) (UnsafeMutableRawPointer?, UInt64, UInt32, Text) -> Void,
-                       _ act: @convention(c) (UnsafeMutableRawPointer?, UInt64, Text, Text) -> Void,
-                       _ agent: UInt32,
-                       _ error: ErrorOut) -> UInt64
-@_silgen_name("nsx_detach") private func nsxDetach(_ client: UInt64)
-@_silgen_name("nsx_free") private func nsxFree(_ text: UnsafeMutablePointer<CChar>?)
-@_silgen_name("nsx_call") private func nsxCall(_ client: UInt64, _ request: UnsafePointer<CChar>, _ error: ErrorOut) -> UnsafeMutablePointer<CChar>?
-@_silgen_name("nsx_later") private func nsxLater(_ client: UInt64, _ request: UnsafePointer<CChar>, _ token: UInt64)
-@_silgen_name("nsx_view_create") private func nsxViewCreate(_ client: UInt64, _ view: UInt64, _ tag: UnsafePointer<CChar>, _ props: UnsafePointer<CChar>, _ error: ErrorOut) -> UnsafeMutableRawPointer?
-@_silgen_name("nsx_view_set_props") private func nsxViewSetProps(_ client: UInt64, _ view: UInt64, _ props: UnsafePointer<CChar>)
-@_silgen_name("nsx_view_destroy") private func nsxViewDestroy(_ client: UInt64, _ view: UInt64)
-@_silgen_name("nsx_fire_after") private func nsxFireAfter(_ client: UInt64, _ token: UInt64)
-@_silgen_name("nsx_reload_if_changed") private func nsxReloadIfChanged() -> Int32
-@_silgen_name("nsx_dev_bytecode_path") private func nsxDevBytecodePath() -> UnsafePointer<CChar>
+// The modules library is a dylib beside this package's, or a framework in a wrapped iOS build.
+private let nsxBridge: UnsafeMutableRawPointer? = dlopen("@rpath/libexact_modules.dylib", RTLD_NOW | RTLD_NOLOAD)
+    ?? dlopen("@rpath/ExactModules.framework/ExactModules", RTLD_NOW | RTLD_NOLOAD)
+
+private func nsx<T>(_ name: String, _ type: T.Type) -> T {
+    guard let symbol = nsxBridge.flatMap({ dlsym($0, name) }) else { fatalError("the app's modules library has no \(name)") }
+    return unsafeBitCast(symbol, to: type)
+}
+
+private let nsxAttach = nsx("nsx_attach_flat", (@convention(c) (UnsafePointer<CChar>, UnsafeMutableRawPointer?,
+    @convention(c) (UnsafeMutableRawPointer?, Text) -> Void,
+    @convention(c) (UnsafeMutableRawPointer?, Text) -> Void,
+    @convention(c) (UnsafeMutableRawPointer?) -> Double,
+    @convention(c) (UnsafeMutableRawPointer?, UInt64, Int32) -> Void,
+    @convention(c) (UnsafeMutableRawPointer?, UInt64, Double) -> Void,
+    @convention(c) (UnsafeMutableRawPointer?, UInt64) -> Void,
+    @convention(c) (UnsafeMutableRawPointer?, UInt64, Int32, Text) -> Void,
+    @convention(c) (UnsafeMutableRawPointer?, UInt64, UInt32, Text) -> Void,
+    @convention(c) (UnsafeMutableRawPointer?, UInt64, Text, Text) -> Void,
+    UInt32, ErrorOut) -> UInt64).self)
+private let nsxDetach = nsx("nsx_detach", (@convention(c) (UInt64) -> Void).self)
+private let nsxFree = nsx("nsx_free", (@convention(c) (UnsafeMutablePointer<CChar>?) -> Void).self)
+private let nsxCall = nsx("nsx_call", (@convention(c) (UInt64, UnsafePointer<CChar>, ErrorOut) -> UnsafeMutablePointer<CChar>?).self)
+private let nsxLater = nsx("nsx_later", (@convention(c) (UInt64, UnsafePointer<CChar>, UInt64) -> Void).self)
+private let nsxViewCreate = nsx("nsx_view_create", (@convention(c) (UInt64, UInt64, UnsafePointer<CChar>, UnsafePointer<CChar>, ErrorOut) -> UnsafeMutableRawPointer?).self)
+private let nsxViewSetProps = nsx("nsx_view_set_props", (@convention(c) (UInt64, UInt64, UnsafePointer<CChar>) -> Void).self)
+private let nsxViewDestroy = nsx("nsx_view_destroy", (@convention(c) (UInt64, UInt64) -> Void).self)
+private let nsxFireAfter = nsx("nsx_fire_after", (@convention(c) (UInt64, UInt64) -> Void).self)
+private let nsxReloadIfChanged = nsx("nsx_reload_if_changed", (@convention(c) () -> Int32).self)
+private let nsxDevBytecodePath = nsx("nsx_dev_bytecode_path", (@convention(c) () -> UnsafePointer<CChar>).self)
 
 private func jsonText(_ value: Any) -> String {
     guard JSONSerialization.isValidJSONObject(value), let data = try? JSONSerialization.data(withJSONObject: value) else { return "{}" }
@@ -69,6 +78,11 @@ public final class HapticPatternPackage: ExactPackage {
 
     public init(context: ExactPackageContext) {
         self.context = context
+        guard nsxBridge.flatMap({ dlsym($0, "nsx_attach_flat") }) != nil else {
+            startError = "the app's modules library has no NativeScript bridge: build NSExact.xcframework with nsx.mjs build"
+            context.log("NativeScript package \(Self.name) failed to start: \(startError)")
+            return
+        }
         var error: UnsafeMutablePointer<CChar>?
         client = nsxAttach(Self.name, Unmanaged.passUnretained(self).toOpaque(),
             { ctx, line in HapticPatternPackage.from(ctx).context.log(string(line)) },
