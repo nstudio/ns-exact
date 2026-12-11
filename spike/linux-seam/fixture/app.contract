@@ -1,0 +1,30 @@
+// The spike's fixture: each press asks the NativeScript module through the package's shim, and
+// `counter` reads the module's count, asked again when the module announces `ns`.
+shape Answer
+  text: string
+
+component Fixture
+  mutation last as shape Answer
+  resource counter = counter() as shape Answer
+  action ask(op: string, ms: string)
+    send last = ns(op, ms)
+  view
+    column gap=8 padding=16
+      button press=ask("probe", "0") testId="probe"
+        text "Probe"
+      button press=ask("count", "0") testId="count"
+        text "Count"
+      button press=ask("spin", "500") testId="spin"
+        text "Spin past the budget"
+      button press=ask("work", "60") testId="work"
+        text "Work on a thread"
+      button press=ask("bump", "40") testId="bump"
+        text "Bump from a worker"
+      button press=ask("tick", "20") testId="tick"
+        text "Bump from a timer"
+      text counter.text testId="counter"
+      match last
+        case some(answer)
+          text answer.text testId="last"
+        case none
+          text "none" testId="last"
