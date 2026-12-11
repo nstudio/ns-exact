@@ -1,0 +1,38 @@
+diff --git a/NativeScript/runtime/android/jsi/EngineHost.cpp b/NativeScript/runtime/android/jsi/EngineHost.cpp
+index 7b54b8d2..a3b0814f 100644
+--- a/NativeScript/runtime/android/jsi/EngineHost.cpp
++++ b/NativeScript/runtime/android/jsi/EngineHost.cpp
+@@ -268,7 +268,7 @@ void EngineHost::Unlock() {
+ 
+ void EngineHost::ExecutePendingJobs() {
+     if (m_runtime == nullptr) return;
+-#if defined(NS_JSI_HOST_RUNTIME)
++#if defined(NS_JSI_HOST_RUNTIME) && !defined(NS_JSI_HOST_DRAINS_MICROTASKS)
+     // The embedder owns the queue and decides when it runs; see ~JSScope.
+ #else
+     m_runtime->drainMicrotasks();
+diff --git a/NativeScript/runtime/android/jsi/EngineHost.h b/NativeScript/runtime/android/jsi/EngineHost.h
+index 9a6016cd..9d8b6080 100644
+--- a/NativeScript/runtime/android/jsi/EngineHost.h
++++ b/NativeScript/runtime/android/jsi/EngineHost.h
+@@ -168,7 +168,8 @@ public:
+     }
+ 
+     ~JSScope() {
+-#if (defined(TARGET_ENGINE_HERMES) && !defined(NS_JSI_HOST_RUNTIME)) || \
++#if (defined(TARGET_ENGINE_HERMES) && \
++     (!defined(NS_JSI_HOST_RUNTIME) || defined(NS_JSI_HOST_DRAINS_MICROTASKS))) || \
+         defined(TARGET_ENGINE_QUICKJS)
+         // Hermes and QuickJS run Promise jobs from an explicit microtask queue and
+         // nothing else on Android drains it; V8 and JSC run theirs themselves when
+@@ -181,6 +182,10 @@ public:
+         // React Native's RuntimeScheduler runs the queue at the end of each task
+         // it dispatches. Draining from inside a nested scope of ours would run
+         // application microtasks at a point RN did not choose.
++        //
++        // NS_JSI_HOST_DRAINS_MICROTASKS is for an embedder whose VM nothing else
++        // drains (one made only for NativeScript): it drains here as a
++        // standalone runtime does.
+         if (m_host->LockDepth() <= 1 && m_host->IsAlive()) {
+             m_host->ExecutePendingJobs();
+         }

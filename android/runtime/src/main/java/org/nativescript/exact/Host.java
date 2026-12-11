@@ -1,0 +1,191 @@
+package org.nativescript.exact;
+
+import android.content.Context;
+import android.os.Looper;
+
+import java.util.HashMap;
+import java.util.Map;
+
+/**
+ * The embedder's half of ns-exact's module seam on Android: {@code globalThis.__nsxHost}, which bridge/runtime.ts
+ * calls with a client number first, routed here to the {@link Client} that attached it. A client is one Exact
+ * extension (a package's adapter) and its JS module; all share the one VM and the one bundle.
+ *
+ * <p>JS reaches this class through the metadata the AAR carries for its own classes, so its public method names and
+ * signatures are the JS-facing contract with runtime.ts and must stay as they are. Main thread only.
+ */
+public final class Host {
+    /** What one attached client does for its module's JS. */
+    public interface Client {
+        void log(String line);
+
+        void changed(String topic);
+
+        double now();
+
+        void frames(int token, boolean start);
+
+        void after(int token, double ms);
+
+        void cancelAfter(int token);
+
+        void reply(int token, int status, String body);
+
+        void event(int view, int kind, String text);
+
+        void act(int element, String action, String text);
+
+        int diag(int kind, String name, double value, String text);
+    }
+
+    private static Host instance;
+
+    private final NativeScript ns;
+    private final Context application;
+    private final Map<Integer, Client> clients = new HashMap<>();
+    private int nextClient = 1;
+    private Object held;
+    private Context viewContext;
+
+    private Host(NativeScript ns, Context application) {
+        this.ns = ns;
+        this.application = application;
+    }
+
+    /**
+     * Starts NativeScript on first use, runs {@code bundle} once (its runtime.ts reads {@code __nsxHost} as it
+     * loads), then attaches {@code client} to the bundle's definition of {@code module}. Returns the client number.
+     */
+    public static synchronized int attach(Context context, byte[] bundle, String module, boolean agent, Client client) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            throw new IllegalStateException("ns-exact attaches on the main thread");
+        }
+        if (instance == null) {
+            NativeScript ns = NativeScript.start(context);
+            Host host = new Host(ns, context.getApplicationContext());
+            ns.setGlobal("__nsxHost", host);
+            ns.evaluateBytecode(bundle, "native.bundle.js");
+            instance = host;
+        }
+        int id = instance.nextClient++;
+        instance.clients.put(id, client);
+        try {
+            instance.ns.evaluate("__nsx.attach(" + id + ", " + quote(module) + ", " + agent + ")", "attach.js");
+        } catch (RuntimeException e) {
+            instance.clients.remove(id);
+            throw e;
+        }
+        return id;
+    }
+
+    public static Host get() {
+        if (instance == null) throw new IllegalStateException("no ns-exact client has attached");
+        return instance;
+    }
+
+    public NativeScript nativeScript() {
+        return ns;
+    }
+
+    /** {@code __nsx.<method>(client, ...args)}, each argument already a JS expression; returns String(result). */
+    public String seam(String method, int client, String... args) {
+        StringBuilder call = new StringBuilder("__nsx.").append(method).append('(').append(client);
+        for (String arg : args) call.append(", ").append(arg);
+        return ns.evaluate(call.append(')').toString(), method + ".js");
+    }
+
+    /**
+     * Makes view {@code view} with JS's factory for {@code tag}, under {@code context} (what {@code viewContext()}
+     * answers in JS while the factory runs), and returns the Java object the factory answered.
+     */
+    public Object createView(int client, int view, String tag, String propsJson, Context context) {
+        viewContext = context;
+        held = null;
+        try {
+            ns.evaluate("__nsxHost.hold(__nsx.viewCreate(" + client + ", " + view + ", " + quote(tag) + ", "
+                    + quote(propsJson) + "))", "viewCreate.js");
+            return held;
+        } finally {
+            held = null;
+            viewContext = null;
+        }
+    }
+
+    public void detach(int client) {
+        try {
+            seam("detach", client);
+        } finally {
+            clients.remove(client);
+        }
+    }
+
+    /** A JS string literal for {@code text}. */
+    public static String quote(String text) {
+        return org.json.JSONObject.quote(text);
+    }
+
+    // What JS calls.
+
+    public void hold(Object value) {
+        held = value;
+    }
+
+    public Context viewContext() {
+        return viewContext;
+    }
+
+    public Context appContext() {
+        return application;
+    }
+
+    public void log(int client, String line) {
+        Client c = clients.get(client);
+        if (c != null) c.log(line);
+        else android.util.Log.i("NSExact", line);
+    }
+
+    public void changed(int client, String topic) {
+        Client c = clients.get(client);
+        if (c != null) c.changed(topic);
+    }
+
+    public double now(int client) {
+        Client c = clients.get(client);
+        return c != null ? c.now() : android.os.SystemClock.uptimeMillis();
+    }
+
+    public void frames(int client, int token, boolean start) {
+        Client c = clients.get(client);
+        if (c != null) c.frames(token, start);
+    }
+
+    public void after(int client, int token, double ms) {
+        Client c = clients.get(client);
+        if (c != null) c.after(token, ms);
+    }
+
+    public void cancelAfter(int client, int token) {
+        Client c = clients.get(client);
+        if (c != null) c.cancelAfter(token);
+    }
+
+    public void reply(int client, int token, int status, String body) {
+        Client c = clients.get(client);
+        if (c != null) c.reply(token, status, body);
+    }
+
+    public void event(int client, int view, int kind, String text) {
+        Client c = clients.get(client);
+        if (c != null) c.event(view, kind, text);
+    }
+
+    public void act(int client, int element, String action, String text) {
+        Client c = clients.get(client);
+        if (c != null) c.act(element, action, text);
+    }
+
+    public int diag(int client, int kind, String name, double value, String text) {
+        Client c = clients.get(client);
+        return c != null ? c.diag(kind, name, value, text) : 0;
+    }
+}
