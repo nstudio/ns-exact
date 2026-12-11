@@ -44,12 +44,20 @@ class DeviceProbePackage(context: ExtensionContext) : ExactExtension(context) {
         throw IllegalStateException("the app has no NativeScript bundle: run scripts/nsx-android.mjs build <app>", e)
     }
 
+    /** What JS can name, which scripts/nsx-android.mjs describes beside the bundle. */
+    @Suppress("UNCHECKED_CAST")
+    private fun metadata(): Array<ByteArray> = try {
+        Class.forName("exact.app.NSExactMetadata").getMethod("streams").invoke(null) as Array<ByteArray>
+    } catch (e: ClassNotFoundException) {
+        throw IllegalStateException("the app has no NativeScript metadata: run scripts/nsx-android.mjs build <app>", e)
+    }
+
     private fun started(): Host? {
         if (client != 0) return Host.get()
         if (startError != null) return null
         val began = System.nanoTime()
         try {
-            client = Host.attach(context.application, bundle(), MODULE, context.agent, seam)
+            client = Host.attach(context.application, bundle(), ::metadata, MODULE, context.agent, seam)
         } catch (e: Throwable) {
             startError = e.message ?: e.javaClass.name
             Log.e(TAG, "$MODULE: NativeScript did not start: $startError")

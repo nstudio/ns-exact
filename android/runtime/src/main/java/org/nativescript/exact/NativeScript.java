@@ -16,6 +16,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.function.Supplier;
 
 /**
  * NativeScript on a Hermes VM of its own, in this process.
@@ -24,13 +25,10 @@ import java.nio.charset.StandardCharsets;
  * arrive there. The VM is made on the first {@link #start} and lives as long as the process.
  */
 public final class NativeScript {
-    /**
-     * Where the app's build puts the metadata in its APK's assets: the generated per-app library
-     * (scripts/nsx-android.mjs), outside the asset root Exact's over-the-air updates replace.
-     */
-    private static final String ASSET_METADATA_DIR = "nativescript-metadata";
     private static final String ASSET_TS_HELPERS = "nativescript/internal/ts_helpers.js";
-    private static final String[] METADATA_FILES = {
+
+    /** The metadata generator's three streams, in the order {@link #start} takes them. */
+    public static final String[] METADATA_FILES = {
             "treeNodeStream.dat", "treeStringsStream.dat", "treeValueStream.dat",
     };
 
@@ -42,7 +40,11 @@ public final class NativeScript {
         this.runtime = runtime;
     }
 
-    public static synchronized NativeScript start(Context context) {
+    /**
+     * Starts the VM. {@code metadata} answers the three streams of {@link #METADATA_FILES}, the description of every
+     * class JS can name; it is asked only when this install has not staged them yet.
+     */
+    public static synchronized NativeScript start(Context context, Supplier<byte[][]> metadata) {
         requireMainThread();
         if (instance != null) {
             return instance;
@@ -57,7 +59,7 @@ public final class NativeScript {
         File root = new File(app.getFilesDir(), "nativescript");
         File dexDir = new File(app.getFilesDir(), "nativescript-dex");
         try {
-            stageMetadata(app, root, stamp);
+            stageMetadata(metadata, root, stamp);
         } catch (IOException e) {
             throw new NativeScriptError("NativeScript could not stage its metadata: " + e.getMessage());
         }
@@ -120,35 +122,30 @@ public final class NativeScript {
         }
     }
 
-    private static void stageMetadata(Context context, File root, String stamp) throws IOException {
+    private static void stageMetadata(Supplier<byte[][]> metadata, File root, String stamp) throws IOException {
         File version = new File(root, ".version");
         if (version.exists() && stamp.equals(new String(readAll(new FileInputStream(version)), StandardCharsets.UTF_8))) {
             return;
+        }
+        long began = System.nanoTime();
+        byte[][] streams = metadata.get();
+        if (streams == null || streams.length != METADATA_FILES.length) {
+            throw new IOException("the app's metadata has " + (streams == null ? "no" : streams.length)
+                    + " streams, not " + METADATA_FILES.length + ": build it with scripts/nsx-android.mjs build");
         }
         File target = new File(root, "metadata");
         if (!target.exists() && !target.mkdirs()) {
             throw new IOException("Could not create " + target);
         }
-        for (String name : METADATA_FILES) {
-            InputStream source;
-            try {
-                source = context.getAssets().open(ASSET_METADATA_DIR + "/" + name);
-            } catch (java.io.FileNotFoundException e) {
-                throw new IOException("the APK has no " + ASSET_METADATA_DIR + "/" + name
-                        + ": build the app's metadata with scripts/nsx-android.mjs build");
-            }
-            try (InputStream in = source;
-                 OutputStream out = new FileOutputStream(new File(target, name))) {
-                byte[] buffer = new byte[64 * 1024];
-                int read;
-                while ((read = in.read(buffer)) != -1) {
-                    out.write(buffer, 0, read);
-                }
+        for (int i = 0; i < METADATA_FILES.length; i++) {
+            try (OutputStream out = new FileOutputStream(new File(target, METADATA_FILES[i]))) {
+                out.write(streams[i]);
             }
         }
         try (OutputStream out = new FileOutputStream(version)) {
             out.write(stamp.getBytes(StandardCharsets.UTF_8));
         }
+        android.util.Log.i("NSExact", "metadata staged in " + (System.nanoTime() - began) / 1_000_000 + " ms");
     }
 
     private static String readAsset(Context context, String name) {

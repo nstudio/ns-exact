@@ -5,6 +5,7 @@ import android.os.Looper;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * The embedder's half of ns-exact's module seam on Android: {@code globalThis.__nsxHost}, which bridge/runtime.ts
@@ -53,15 +54,17 @@ public final class Host {
     }
 
     /**
-     * Starts NativeScript on first use, runs {@code bundle} once (its runtime.ts reads {@code __nsxHost} as it
-     * loads), then attaches {@code client} to the bundle's definition of {@code module}. Returns the client number.
+     * Starts NativeScript on first use, with {@code metadata} as {@link NativeScript#start} takes it, runs
+     * {@code bundle} once (its runtime.ts reads {@code __nsxHost} as it loads), then attaches {@code client} to the
+     * bundle's definition of {@code module}. Returns the client number.
      */
-    public static synchronized int attach(Context context, byte[] bundle, String module, boolean agent, Client client) {
+    public static synchronized int attach(Context context, byte[] bundle, Supplier<byte[][]> metadata, String module,
+                                          boolean agent, Client client) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             throw new IllegalStateException("ns-exact attaches on the main thread");
         }
         if (instance == null) {
-            NativeScript ns = NativeScript.start(context);
+            NativeScript ns = NativeScript.start(context, metadata);
             Host host = new Host(ns, context.getApplicationContext());
             ns.setGlobal("__nsxHost", host);
             ns.evaluateBytecode(bundle, "native.bundle.js");

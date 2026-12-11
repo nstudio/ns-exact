@@ -9,7 +9,8 @@
 //   bun scripts/nsx.mjs js <app dir> --target ios --serve [--port N]   serve it to a phone, rebuilt on each edit
 //   bun scripts/nsx.mjs package <package dir>      write the package's Swift adapter, apple/NSExactPackage.swift
 // Each app verb takes --target ios-sim|ios|macos (default ios-sim; ios is a device); build and js take --no-check.
-// --target android hands build and check to scripts/nsx-android.mjs.
+// --target android hands build and check to scripts/nsx-android.mjs, whose build takes --exact [args] to run Exact's
+// Android build after.
 // A module is modules/apple/native.ts, or native.ios.ts and native.macos.ts, each importing shared files.
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';

@@ -28,7 +28,7 @@ public class MainActivity extends Activity {
         setContentView(root);
 
         long started = System.nanoTime();
-        ns = NativeScript.start(this);
+        ns = NativeScript.start(this, this::metadata);
         Log.i(TAG, "started in " + (System.nanoTime() - started) / 1_000_000 + " ms");
 
         check("java.lang.String", "new java.lang.String(\"x\").length()", "1");
@@ -128,6 +128,17 @@ public class MainActivity extends Activity {
     private static String firstLine(String s) {
         int nl = s == null ? -1 : s.indexOf('\n');
         return nl < 0 ? String.valueOf(s) : s.substring(0, nl);
+    }
+
+    /** The metadata this app's build generates into its assets (build.gradle.kts, GenerateMetadata). */
+    private byte[][] metadata() {
+        byte[][] streams = new byte[NativeScript.METADATA_FILES.length][];
+        try {
+            for (int i = 0; i < streams.length; i++) streams[i] = readAsset("nativescript-metadata/" + NativeScript.METADATA_FILES[i]);
+        } catch (IOException e) {
+            throw new IllegalStateException("no metadata in this APK's assets", e);
+        }
+        return streams;
     }
 
     private byte[] readAsset(String name) throws IOException {
