@@ -1,5 +1,5 @@
 {
-  "$schema": "../../vendor/exact/scripts/app.schema.json",
+  "$schema": ".exact/checkout/scripts/app.schema.json",
   "name": "Nslab",
   "short_name": "Nslab",
   "id": "com.example.nslab-1af2db",

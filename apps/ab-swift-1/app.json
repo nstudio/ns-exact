@@ -1,5 +1,5 @@
 {
-  "$schema": "../../vendor/exact/scripts/app.schema.json",
+  "$schema": ".exact/checkout/scripts/app.schema.json",
   "name": "Ab Swift 1",
   "short_name": "Ab Swift 1",
   "id": "com.example.ab-swift-1-cfa493",

@@ -103,7 +103,25 @@ mkdirSync(outFile ? dirname(outFile) : gen, { recursive: true });
 const suffixes = [`.${target.platform}`, ''];
 const platformFile = (base) => suffixes.map((s) => `${base}${s}.ts`).find((f) => existsSync(f)) ?? `${base}.ts`;
 const ownModule = platformFile(resolve(app, 'modules/apple/native'));
-const { appleImplementations } = await import(resolve(root, 'vendor/exact/js/bake/src/typescript.mjs'));
+const { appleImplementations, moduleInterfaces, usedPackages } = await import(resolve(root, 'vendor/exact/js/bake/src/typescript.mjs'));
+// Exact binds the implementations of the extensions its compiled plan names: the newest bake's for this
+// target and trust, unless the app's sources changed after it. Otherwise they are the interfaces the app
+// imports, or whose views it places.
+const bakedExtensions = () => {
+  const name = `${target.platform}-${target.hermes}.artifacts.json`, bakes = resolve(app, 'target/bake'), trust = dev ? 'development' : 'production';
+  const found = (existsSync(bakes) ? readdirSync(bakes) : []).map((key) => resolve(bakes, key, readJson(resolve(app, 'app.json')).app?.id ?? '', trust, name))
+    .filter((f) => existsSync(f)).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+  const sources = ['app.contract', 'app.ts', 'app.json', 'package.json'].map((f) => resolve(app, f)).filter((f) => existsSync(f));
+  return found && newest(sources) <= statSync(found).mtimeMs ? readJson(found).extensions : undefined;
+};
+const inferredExtensions = () => {
+  const used = usedPackages(app);
+  const placesView = (i) => (Array.isArray(i.declaration.views) ? i.declaration.views : Object.keys(i.declaration.views ?? {}))
+    .some((tag) => new RegExp(`(^|[^\\w-])${tag}([^\\w-]|$)`).test(used.text));
+  return Object.fromEntries(moduleInterfaces(app).filter((i) => used.names.has(i.name) || placesView(i))
+    .map((i) => [i.name.split('/').at(-1), i.name]));
+};
+const extensions = bakedExtensions() ?? inferredExtensions();
 // Bun copies a `file:` dependency into node_modules, so its native.ts is read from the source
 // directory: an edit there then reaches the bundle without another `bun install`.
 const appDependencies = existsSync(resolve(app, 'package.json')) ? readJson(resolve(app, 'package.json')).dependencies ?? {} : {};
@@ -111,7 +129,7 @@ const sourceOf = (name, installed) => {
   const spec = appDependencies[name];
   return platformFile(typeof spec === 'string' && spec.startsWith('file:') ? resolve(app, spec.slice(5), 'apple/native') : installed);
 };
-const packages = appleImplementations(app, target.platform)
+const packages = appleImplementations(app, target.platform, extensions)
   .filter((p) => p.sources.some((f) => basename(f) === 'NSExactPackage.swift'))
   .map((p) => {
     const dir = dirname(p.sources.find((f) => basename(f) === 'NSExactPackage.swift'));

@@ -2,7 +2,7 @@
 # Fetches the pinned Exact and NativeScript sources, and builds NativeScript's metadata tools from them.
 set -e
 ROOT=${0:A:h:h}
-EXACT_COMMIT=94b8671f70fe2e25b307a40e7fce66dc27c9f802
+EXACT_COMMIT=9f23fa5326898560f79152b344b2b4a7319a9878
 RUNTIMES_COMMIT=c68bbeff9e53d9768341b25352c842dc10e97a50
 # The binary metadata comes from this older generator: it keeps the categories of the classes a release
 # build retains (UIColor's system colours), which the newer one's whitelist drops.
@@ -11,13 +11,18 @@ TOOLS=$ROOT/.gen/metadata-tools
 
 if [ ! -d $ROOT/vendor/exact/.git ]; then
   git clone https://github.com/expo/exact.git $ROOT/vendor/exact
-  git -C $ROOT/vendor/exact checkout $EXACT_COMMIT
+fi
+if [ "$(git -C $ROOT/vendor/exact rev-parse HEAD)" != $EXACT_COMMIT ]; then
+  if [ -n "$(git -C $ROOT/vendor/exact status --porcelain --untracked-files=no)" ]; then
+    echo "setup.sh: vendor/exact has changes to tracked files; commit or stash them to move it to $EXACT_COMMIT" >&2
+    exit 1
+  fi
+  git -C $ROOT/vendor/exact fetch origin $EXACT_COMMIT
+  git -C $ROOT/vendor/exact checkout --detach $EXACT_COMMIT
 fi
 # Exact's setup names everything a host lacks and exits non-zero for any of it, Chrome for its web tests included;
 # the Apple builds here need only Xcode and its Hermes bundles, which it reports above.
 (cd $ROOT/vendor/exact && bun scripts/exact.mjs setup) || echo "setup.sh: exact setup reported what this Mac lacks; continuing"
-
-rustup target add aarch64-apple-ios-sim aarch64-apple-ios --toolchain 1.97.0
 
 if [ ! -d $ROOT/vendor/ns-runtimes/.git ]; then
   git clone --filter=blob:none --no-checkout https://github.com/NativeScript/runtimes.git $ROOT/vendor/ns-runtimes

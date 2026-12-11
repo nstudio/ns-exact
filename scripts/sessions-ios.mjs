@@ -32,11 +32,11 @@ try {
   check(s.sessions?.join(',') === 'a,b', `the host has sessions a and b: ${JSON.stringify(s.sessions)}`);
   await s.clock('settle');
 
-  s.session = 'b';
+  await s.use('b');
   await s.tap('slider', { drag: { dx: 80, dy: 0, over: 300 } });
   await s.clock('settle');
   const level = text(await s.tree(), 'level'), countB = await changes(s);
-  s.session = 'a';
+  await s.use('a');
   check(level !== 'Slider: 50', `b's slider moved: ${level}`);
   check(text(await s.tree(), 'level') === 'Slider: 50', 'a\'s slider stayed at 50');
   check(countB > 0 && (await changes(s)) === 0, `only b counted its slider's changes (b ${countB})`);
@@ -50,7 +50,7 @@ try {
   try { await s.tree(); } catch (e) { refused = e.message; }
   check(refused != null, `a is refused after destroy: ${refused}`);
 
-  s.session = 'b';
+  await s.use('b');
   // From the thumb, which the first drag left right of the middle.
   await s.tap('slider', { drag: { from: [178, 22], dx: -120, dy: 0, over: 300 } });
   await s.clock('settle');
