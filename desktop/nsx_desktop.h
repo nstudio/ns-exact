@@ -80,14 +80,27 @@ NSX_API void nsx_later(uint64_t client, const char *request, uint64_t token);
 NSX_API void nsx_fire_after(uint64_t client, uint64_t token);
 NSX_API void nsx_tick(uint64_t client, uint64_t token, double now, double seq);
 
-// A development library only (nsx-desktop.mjs build without --release): `path` names a file of Hermes bytecode, as
-// nsx-desktop.mjs js --out writes it, that runs in place of the attach's bytecode when the VM starts, if it exists
-// then, and runs again in the same VM each time it changes, after which every client's log hears "reloaded
-// native.ts" and its `changed` "nsx:reload". The attach's bytecode still names the bundle a later attach must match.
-// Call it before the attach that starts the VM; the shim does, with NSX_DEV_PATH, unless Exact builds it with
-// production trust. Returns 0 with *error set (free with nsx_free) in a release library, for an empty path, or once
-// the VM has started.
-NSX_API int nsx_dev_bytecode(const char *path, char **error);
+// A development library only (nsx-desktop.mjs build without --release): `source` names where development bytecode
+// comes from. A file, as nsx-desktop.mjs js --out writes it, runs in place of the attach's bytecode when the VM starts,
+// if it exists then, and again each time it changes. An http:// URL is long-polled: GET <url>?after=<SHA-256 hex of
+// the bytecode last received>, 200 with other bytecode, 204 or 304 when there is none after a hold, as Android's
+// development builds ask. Either runs in the same VM, after which every client's log hears "reloaded native.ts" and
+// its `changed` "nsx:reload". The attach's bytecode still names the bundle a later attach must match. Call it before
+// the attach that starts the VM; the shim does, with NSX_DEV_PATH, else nsx/native.hbc beside EXACT_DEV_PLAN's URL,
+// unless Exact builds it with production trust. Returns 0 with *error set (free with nsx_free) in a release library,
+// for no source or an https one, or once the VM has started.
+NSX_API int nsx_dev_bytecode(const char *source, char **error);
+
+// The agent's runOnDevice, as bridge/nsx.h's: only while development bytecode is followed (nsx_dev_bytecode), and
+// refused by a release library; any other answers {"error":…}. Runs Hermes bytecode (the VM compiles no source;
+// compile it with -emit-async-break-check, or the 100 ms budget cannot stop it) as one turn on the JS thread, then
+// drains microtasks. Answers {"value":…} with the completion value as JSON.stringify
+// gives it (undefined is null), {"error":"…"}, or {"pending":<n>} when it is a thenable that has not settled yet.
+// Free the answer with nsx_free.
+NSX_API char *nsx_eval(const uint8_t *bytecode, size_t length);
+// A pending eval's {"value":…} or {"error":"…"}, once, or null while it is pending; {"error":…} for an id it does not
+// know. Free the answer with nsx_free.
+NSX_API char *nsx_eval_poll(uint64_t pending);
 
 // 1 once the VM has started.
 NSX_API int nsx_running(void);

@@ -11,8 +11,9 @@
 //!   `NativeReply` from the JS thread.
 //! - The library's `changed` is the `Changed` the host gave `changes()`.
 //! - In a development build, NSX_DEV_PATH=<file> names bytecode the library runs in place of the bundle's and runs
-//!   again each time it changes (desktop/nsx_desktop.h `nsx_dev_bytecode`). A build made with `--release`, or by
-//!   Exact with production trust (EXACT_UPDATE_TRUST=production), runs only the bundle's.
+//!   again each time it changes; without it, a development plan URL (EXACT_DEV_PLAN=http://…) names
+//!   nsx/native.hbc beside it, long-polled (desktop/nsx_desktop.h `nsx_dev_bytecode`). A build made with `--release`,
+//!   or by Exact with production trust (EXACT_UPDATE_TRUST=production), runs only the bundle's.
 
 use exact_js::{json, Changed, Json, LaterHandler, NativeModule, NativeReply, NativeStorage};
 use std::collections::HashMap;
@@ -66,6 +67,8 @@ extern "C" {
     fn nsx_call(client: u64, request: *const c_char, error: *mut *mut c_char) -> *mut c_char;
     fn nsx_later(client: u64, request: *const c_char, token: u64);
     fn nsx_dev_bytecode(path: *const c_char, error: *mut *mut c_char) -> c_int;
+    fn nsx_eval(code: *const u8, length: usize) -> *mut c_char;
+    fn nsx_eval_poll(pending: u64) -> *mut c_char;
     fn nsx_running() -> c_int;
     fn nsx_thread_id() -> u64;
 }
@@ -96,6 +99,8 @@ mod nsx_dll {
         call: unsafe extern "C" fn(u64, *const c_char, *mut *mut c_char) -> *mut c_char,
         later: unsafe extern "C" fn(u64, *const c_char, u64),
         dev_bytecode: unsafe extern "C" fn(*const c_char, *mut *mut c_char) -> c_int,
+        eval: unsafe extern "C" fn(*const u8, usize) -> *mut c_char,
+        eval_poll: unsafe extern "C" fn(u64) -> *mut c_char,
         running: unsafe extern "C" fn() -> c_int,
         thread_id: unsafe extern "C" fn() -> u64,
     }
@@ -124,6 +129,8 @@ mod nsx_dll {
                 call: std::mem::transmute(symbol(c"nsx_call")?),
                 later: std::mem::transmute(symbol(c"nsx_later")?),
                 dev_bytecode: std::mem::transmute(symbol(c"nsx_dev_bytecode")?),
+                eval: std::mem::transmute(symbol(c"nsx_eval")?),
+                eval_poll: std::mem::transmute(symbol(c"nsx_eval_poll")?),
                 running: std::mem::transmute(symbol(c"nsx_running")?),
                 thread_id: std::mem::transmute(symbol(c"nsx_thread_id")?),
             })
@@ -156,6 +163,12 @@ mod nsx_dll {
     }
     pub unsafe fn nsx_dev_bytecode(path: *const c_char, error: *mut *mut c_char) -> c_int {
         api().map_or(0, |a| (a.dev_bytecode)(path, error))
+    }
+    pub unsafe fn nsx_eval(code: *const u8, length: usize) -> *mut c_char {
+        api().map_or(std::ptr::null_mut(), |a| (a.eval)(code, length))
+    }
+    pub unsafe fn nsx_eval_poll(pending: u64) -> *mut c_char {
+        api().map_or(std::ptr::null_mut(), |a| (a.eval_poll)(pending))
     }
     pub unsafe fn nsx_running() -> c_int {
         API.get().and_then(|r| r.as_ref().ok()).map_or(0, |a| (a.running)())
@@ -230,17 +243,34 @@ extern "C" fn on_log(ctx: *mut c_void, line: *const c_char) {
     log(shared(ctx), lossy(line).into_owned());
 }
 
-/// NSX_DEV_PATH handed to the library, or refused, once per process and before NativeScript starts.
+/// nsx/native.hbc beside a development plan's URL: its directory, without query or fragment.
+fn beside(plan: &str) -> Option<String> {
+    if !plan.starts_with("http://") && !plan.starts_with("https://") {
+        return None;
+    }
+    let plan = plan.split(['?', '#']).next().unwrap_or(plan);
+    let host_end = plan.find("://").map(|i| i + 3).and_then(|start| plan[start..].find('/').map(|i| start + i));
+    let dir = match host_end {
+        Some(path) => &plan[..path + plan[path..].rfind('/').unwrap_or(0) + 1],
+        None => return Some(format!("{plan}/nsx/native.hbc")),
+    };
+    Some(format!("{dir}nsx/native.hbc"))
+}
+
+/// Where development bytecode comes from, handed to the library, or refused, once per process and before
+/// NativeScript starts.
 fn develop(shared: &Shared) {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let Some(path) = std::env::var_os("NSX_DEV_PATH").filter(|p| !p.is_empty()) else { return };
+        let named = std::env::var_os("NSX_DEV_PATH").filter(|p| !p.is_empty()).map(|p| ("NSX_DEV_PATH", p.to_string_lossy().into_owned()));
+        let planned = || std::env::var("EXACT_DEV_PLAN").ok().and_then(|plan| beside(&plan)).map(|url| ("EXACT_DEV_PLAN", url));
+        let Some((from, source)) = named.or_else(planned) else { return };
         if PRODUCTION || !DEVELOPMENT {
             let why = if PRODUCTION { "Exact built this app with production trust" } else { "the module was built with --release" };
-            return log(shared, format!("refused development bytecode from NSX_DEV_PATH: {why}, so it runs only the bytecode built into it"));
+            return log(shared, format!("refused development bytecode from {from}: {why}, so it runs only the bytecode built into it"));
         }
-        let Some(path) = path.to_str().and_then(|p| CString::new(p).ok()) else {
-            return log(shared, "NSX_DEV_PATH is not a UTF-8 path without NUL".to_owned());
+        let Some(path) = CString::new(source).ok() else {
+            return log(shared, format!("{from} holds a NUL"));
         };
         let mut error = null_mut();
         if unsafe { nsx_dev_bytecode(path.as_ptr(), &mut error) } == 0 {
@@ -323,6 +353,27 @@ fn attach(shared: &Arc<Shared>, module: &str) -> Result<u64, String> {
     Ok(client)
 }
 
+/// The seam test's way to nsx_eval, as a companion would call it: bytecode from NSX_PROBE_EVAL_DIR/<name>.hbc, its
+/// first answer, then the settled one.
+fn probe_eval(name: &str) -> Result<Json, String> {
+    let dir = std::env::var_os("NSX_PROBE_EVAL_DIR").ok_or("no NSX_PROBE_EVAL_DIR")?;
+    let code = std::fs::read(std::path::Path::new(&dir).join(format!("{name}.hbc"))).map_err(|e| format!("{name}.hbc: {e}"))?;
+    let parse = |text: *mut c_char| take(text).parse::<Json>().unwrap_or(Json::Null);
+    let first = parse(unsafe { nsx_eval(code.as_ptr(), code.len()) });
+    let Some(pending) = first.get("pending").and_then(|p| p.as_u64()) else { return Ok(json!({ "first": first })) };
+    let deadline = Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let answer = unsafe { nsx_eval_poll(pending) };
+        if !answer.is_null() {
+            return Ok(json!({ "first": first, "settled": parse(answer), "again": parse(unsafe { nsx_eval_poll(pending) }) }));
+        }
+        if Instant::now() > deadline {
+            return Ok(json!({ "first": first, "settled": "timed out" }));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 pub struct NsExact {
     app: String,
     shared: Arc<Shared>,
@@ -363,6 +414,11 @@ impl NativeModule for NsExact {
     }
 
     fn call(&mut self, request: &Json) -> Result<Json, String> {
+        if PROBE {
+            if let Some(name) = request.get("nsx:eval").and_then(|c| c.as_str()) {
+                return probe_eval(name);
+            }
+        }
         let began = Instant::now();
         let running_before = unsafe { nsx_running() } != 0;
         let (module, forwarded) = route(request);

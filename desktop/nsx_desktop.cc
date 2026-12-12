@@ -10,6 +10,7 @@
 #include "c/hermes_napi_c.h"
 
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <cmath>
 #include <chrono>
@@ -31,15 +32,24 @@
 
 #if defined(_WIN32)
 #define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <psapi.h>
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "ws2_32.lib")
 #elif defined(__APPLE__)
 #include <mach/mach.h>
 #include <pthread.h>
-#else
-#include <sys/syscall.h>
+#endif
+#if !defined(_WIN32)
+#include <netdb.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
+#if !defined(__APPLE__)
+#include <sys/syscall.h>
+#endif
 #endif
 
 #if defined(_WIN32)
@@ -263,6 +273,9 @@ struct VM {
   uint64_t nextJsTimer = 1;
   // The nesting level of the timer whose callback is running, 0 outside one.
   int timerNesting = 0;
+  // nsx_eval results by id; an empty string is one still pending.
+  std::map<uint64_t, std::string> evals;
+  uint64_t nextEval = 1;
 };
 
 // The bridge caches JSI values it never releases, so the VM lives for the process. JS thread only.
@@ -662,8 +675,9 @@ void stopped() {
 }
 
 #ifndef NSX_RELEASE
-// Development bytecode (nsx_dev_bytecode): a file the library reads when the VM starts and then watches. A sidecar
-// replaces it by renaming a new file over it; a reader that caught a partial write sees the file change again.
+// Development bytecode (nsx_dev_bytecode): a file the library reads when the VM starts and then watches, or a URL it
+// long-polls. A sidecar replaces the file by renaming a new one over it; a reader that caught a partial write sees the
+// file change again.
 std::mutex &devMu() {
   static std::mutex m;
   return m;
@@ -741,6 +755,260 @@ void runDev(const std::shared_ptr<OwnedBytes> &bytes, const std::string &path) {
     logLine(&h, "reloaded native.ts");
     if (h.changed) h.changed(h.ctx, "nsx:reload");
   }
+}
+
+bool isUrl(const std::string &source) { return source.rfind("http://", 0) == 0; }
+
+// SHA-256, as lowercase hex: the version a development server compares `after` with.
+std::string sha256Hex(const uint8_t *data, size_t size) {
+  static const uint32_t k[64] = {
+      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
+      0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+      0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+      0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
+      0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+      0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+  uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+  auto rotr = [](uint32_t x, int n) { return (x >> n) | (x << (32 - n)); };
+  std::vector<uint8_t> m(data, data + size);
+  m.push_back(0x80);
+  while (m.size() % 64 != 56) m.push_back(0);
+  uint64_t bits = static_cast<uint64_t>(size) * 8;
+  for (int i = 7; i >= 0; i--) m.push_back(static_cast<uint8_t>(bits >> (i * 8)));
+  for (size_t off = 0; off < m.size(); off += 64) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++)
+      w[i] = (uint32_t(m[off + 4 * i]) << 24) | (uint32_t(m[off + 4 * i + 1]) << 16) | (uint32_t(m[off + 4 * i + 2]) << 8) | m[off + 4 * i + 3];
+    for (int i = 16; i < 64; i++) {
+      uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+      uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (int i = 0; i < 64; i++) {
+      uint32_t t1 = hh + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + k[i] + w[i];
+      uint32_t t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+      hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+  }
+  static const char digits[] = "0123456789abcdef";
+  std::string hex;
+  for (uint32_t v : h)
+    for (int i = 28; i >= 0; i -= 4) hex += digits[(v >> i) & 15];
+  return hex;
+}
+
+#if defined(_WIN32)
+using Socket = SOCKET;
+const Socket kNoSocket = INVALID_SOCKET;
+void closeSocket(Socket s) { closesocket(s); }
+#else
+using Socket = int;
+const Socket kNoSocket = -1;
+void closeSocket(Socket s) { close(s); }
+#endif
+
+// One GET to http://host[:port]/path over a socket of its own, Connection: close. Returns the status (0 when the
+// exchange failed) and fills `body` for a 200.
+int httpGet(const std::string &url, std::vector<uint8_t> &body) {
+#if defined(_WIN32)
+  static bool started = [] {
+    WSADATA data;
+    return WSAStartup(MAKEWORD(2, 2), &data) == 0;
+  }();
+  if (!started) return 0;
+#endif
+  std::string rest = url.substr(7);
+  size_t slash = rest.find('/');
+  std::string authority = rest.substr(0, slash), target = slash == std::string::npos ? "/" : rest.substr(slash);
+  std::string host = authority, port = "80";
+  size_t colon = authority.rfind(':');
+  if (colon != std::string::npos && authority.find(']') == std::string::npos) {
+    host = authority.substr(0, colon);
+    port = authority.substr(colon + 1);
+  }
+  if (!host.empty() && host.front() == '[') host = host.substr(1, host.size() - 2);
+  addrinfo hints{}, *found = nullptr;
+  hints.ai_socktype = SOCK_STREAM;
+  if (getaddrinfo(host.c_str(), port.c_str(), &hints, &found) != 0 || !found) return 0;
+  Socket s = kNoSocket;
+  for (addrinfo *a = found; a && s == kNoSocket; a = a->ai_next) {
+    s = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+    if (s == kNoSocket) continue;
+    if (connect(s, a->ai_addr, static_cast<int>(a->ai_addrlen)) != 0) {
+      closeSocket(s);
+      s = kNoSocket;
+    }
+  }
+  freeaddrinfo(found);
+  if (s == kNoSocket) return 0;
+  // Longer than a long-polling server holds a request.
+#if defined(_WIN32)
+  DWORD wait = 60000;
+  setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&wait), sizeof wait);
+#else
+  timeval wait{60, 0};
+  setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
+#endif
+  std::string request = "GET " + target + " HTTP/1.1\r\nHost: " + authority + "\r\nAccept: application/octet-stream\r\nConnection: close\r\n\r\n";
+  bool sent = send(s, request.data(), static_cast<int>(request.size()), 0) == static_cast<int>(request.size());
+  std::vector<uint8_t> raw;
+  char buffer[64 * 1024];
+  for (;;) {
+    int got = sent ? static_cast<int>(recv(s, buffer, sizeof buffer, 0)) : 0;
+    if (got <= 0) break;
+    raw.insert(raw.end(), buffer, buffer + got);
+  }
+  closeSocket(s);
+  static const char separator[] = "\r\n\r\n";
+  auto end = std::search(raw.begin(), raw.end(), separator, separator + 4);
+  if (end == raw.end()) return 0;
+  std::string head(raw.begin(), end);
+  int status = 0;
+  if (sscanf(head.c_str(), "HTTP/1.%*d %d", &status) != 1) return 0;
+  if (status != 200) return status;
+  std::string lower = head;
+  std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  std::vector<uint8_t> payload(end + 4, raw.end());
+  if (lower.find("transfer-encoding: chunked") != std::string::npos) {
+    size_t at = 0;
+    for (;;) {
+      size_t line = std::search(payload.begin() + at, payload.end(), separator, separator + 2) - payload.begin();
+      if (line >= payload.size()) return 0;
+      size_t chunk = std::strtoul(std::string(payload.begin() + at, payload.begin() + line).c_str(), nullptr, 16);
+      at = line + 2;
+      if (!chunk) break;
+      if (at + chunk > payload.size()) return 0;
+      body.insert(body.end(), payload.begin() + at, payload.begin() + at + chunk);
+      at += chunk + 2;
+    }
+  } else {
+    size_t length = lower.find("content-length:");
+    if (length != std::string::npos) {
+      size_t want = std::strtoul(lower.c_str() + length + 15, nullptr, 10);
+      if (payload.size() < want) return 0;
+      payload.resize(want);
+    }
+    body = std::move(payload);
+  }
+  return status;
+}
+
+// Long-polls `url`?after=<the version last received>: 200 is other bytecode, 204 or 304 none newer. A server that
+// answers at once without holding the request is asked at most four times a second; one that fails, once a second.
+void pollDev(std::string url, std::string seen) {
+  std::thread([url, seen]() mutable {
+    for (;;) {
+      auto began = Clock::now();
+      std::vector<uint8_t> body;
+      int status = httpGet(url + (url.find('?') == std::string::npos ? "?" : "&") + "after=" + seen, body);
+      bool changed = false;
+      if (status == 200 && !body.empty()) {
+        std::string version = sha256Hex(body.data(), body.size());
+        if (version != seen) {
+          seen = version;
+          changed = true;
+          auto bytes = std::make_shared<OwnedBytes>(std::move(body));
+          post([bytes, url] { runDev(bytes, url); });
+        }
+      }
+      auto pause = status == 0 || status >= 400 ? std::chrono::milliseconds(1000)
+                   : !changed && Clock::now() - began < std::chrono::milliseconds(250) ? std::chrono::milliseconds(250)
+                                                                                         : std::chrono::milliseconds(0);
+      std::this_thread::sleep_for(pause);
+    }
+  }).detach();
+}
+
+std::string quoted(const std::string &text) {
+  std::string out = "\"";
+  for (unsigned char c : text) {
+    if (c == '"' || c == '\\') { out += '\\'; out += static_cast<char>(c); }
+    else if (c == '\n') out += "\\n";
+    else if (c < 0x20) { char esc[8]; snprintf(esc, sizeof esc, "\\u%04x", c); out += esc; }
+    else out += static_cast<char>(c);
+  }
+  return out + "\"";
+}
+
+std::string errorJson(const std::string &message) { return "{\"error\":" + quoted(message) + "}"; }
+
+// JSON.stringify inside the VM; undefined, and anything else it answers with no text for, is null.
+std::string valueJson(jsi::Runtime &rt, const jsi::Value &value) {
+  auto json = rt.global().getPropertyAsObject(rt, "JSON").getPropertyAsFunction(rt, "stringify").call(rt, value);
+  return "{\"value\":" + (json.isString() ? json.getString(rt).utf8(rt) : std::string("null")) + "}";
+}
+
+std::string rejectionJson(jsi::Runtime &rt, const jsi::Value &reason) {
+  try {
+    std::string message = reason.toString(rt).utf8(rt);
+    if (reason.isObject()) {
+      auto stack = reason.getObject(rt).getProperty(rt, "stack");
+      // A stack opens with the error's own text.
+      if (stack.isString()) message = stack.getString(rt).utf8(rt);
+    }
+    return errorJson(message);
+  } catch (const std::exception &e) {
+    return errorJson(e.what());
+  }
+}
+
+// A result nobody polls (its caller gave up) is dropped, oldest first.
+void keepEval(uint64_t id, std::string json) {
+  vm->evals[id] = std::move(json);
+  while (vm->evals.size() > 64) vm->evals.erase(vm->evals.begin());
+}
+
+// JS thread only.
+std::string evalHere(std::shared_ptr<OwnedBytes> bytes) {
+  if (!vm || !vm->rt) return errorJson("NativeScript is not running" + (vm ? ": " + vm->startError : std::string()));
+  uint64_t client = vm->clients.empty() ? 0 : vm->clients.begin()->first;
+  uint64_t pending = 0;
+  std::string out;
+  char *error = nullptr;
+  bool ok = guarded(client, &error, [&] {
+    jsi::Runtime &rt = *vm->rt;
+    jsi::Value value = rt.evaluateJavaScript(bytes, "eval.hbc");
+    rt.drainMicrotasks();
+    jsi::Value then = value.isObject() ? value.getObject(rt).getProperty(rt, "then") : jsi::Value::undefined();
+    if (!then.isObject() || !then.getObject(rt).isFunction(rt)) {
+      out = valueJson(rt, value);
+      return;
+    }
+    uint64_t id = vm->nextEval++;
+    auto settle = [&rt, id](bool fulfilled) {
+      return jsi::Function::createFromHostFunction(rt, jsi::PropNameID::forAscii(rt, fulfilled ? "fulfilled" : "rejected"), 1,
+          [id, fulfilled](jsi::Runtime &r, const jsi::Value &, const jsi::Value *a, size_t count) -> jsi::Value {
+            jsi::Value arg = count ? jsi::Value(r, a[0]) : jsi::Value::undefined();
+            std::string json;
+            if (!fulfilled) json = rejectionJson(r, arg);
+            else try { json = valueJson(r, arg); } catch (const std::exception &e) { json = errorJson(e.what()); }
+            auto kept = vm->evals.find(id);
+            if (kept != vm->evals.end()) kept->second = json;
+            return jsi::Value::undefined();
+          });
+    };
+    keepEval(id, "");
+    pending = id;
+    then.getObject(rt).getFunction(rt).callWithThis(rt, value.getObject(rt), settle(true), settle(false));
+  });
+  if (!ok) {
+    std::string message = error ? error : "eval failed";
+    free(error);
+    if (pending) vm->evals.erase(pending);
+    return errorJson(message);
+  }
+  if (!pending) return out;
+  // A thenable that settled within the turn answers at once.
+  auto settled = vm->evals.find(pending);
+  if (settled != vm->evals.end() && !settled->second.empty()) {
+    std::string json = std::move(settled->second);
+    vm->evals.erase(settled);
+    return json;
+  }
+  return "{\"pending\":" + std::to_string(pending) + "}";
 }
 
 void watchDev(std::string path, DevStamp seen) {
@@ -827,7 +1095,9 @@ bool start(std::shared_ptr<OwnedBytes> bytes, std::string &error) {
     std::lock_guard<std::mutex> lock(devMu());
     path = devPath();
   }
-  if (!path.empty()) {
+  if (isUrl(path)) {
+    pollDev(path, sha256Hex(bytes->data(), bytes->size()));
+  } else if (!path.empty()) {
     DevStamp seen = stampOf(path);
     if (seen.exists) {
       if (auto dev = readDev(path)) runDev(dev, path);
@@ -961,6 +1231,10 @@ NSX_API int nsx_dev_bytecode(const char *path, char **error) {
     if (error) *error = dupString("nsx_dev_bytecode: no path");
     return 0;
   }
+  if (named.rfind("https://", 0) == 0) {
+    if (error) *error = dupString("nsx_dev_bytecode: " + named + ": the library fetches development bytecode over http only");
+    return 0;
+  }
   std::lock_guard<std::mutex> lock(devMu());
   if (running && devPath() != named) {
     if (error) *error = dupString("nsx_dev_bytecode: NativeScript has started, so " + named + " is not watched; name it before the first attach");
@@ -968,6 +1242,42 @@ NSX_API int nsx_dev_bytecode(const char *path, char **error) {
   }
   devPath() = named;
   return 1;
+#endif
+}
+
+NSX_API char *nsx_eval(const uint8_t *code, size_t length) {
+#ifdef NSX_RELEASE
+  (void)code;
+  (void)length;
+  return dupString("{\"error\":\"nsx_eval is refused: this nsx library is a release build\"}");
+#else
+  bool following;
+  {
+    std::lock_guard<std::mutex> lock(devMu());
+    following = !devPath().empty();
+  }
+  if (!following) return dupString(errorJson("nsx_eval runs only in a development build that follows development bytecode (NSX_DEV_PATH, or EXACT_DEV_PLAN's URL)"));
+  if (!running) return dupString(errorJson("NativeScript is not running"));
+  if (!code || !length) return dupString(errorJson("no bytecode"));
+  auto bytes = std::make_shared<OwnedBytes>(std::vector<uint8_t>(code, code + length));
+  return dupString(onJs<std::string>([&] { return evalHere(bytes); }));
+#endif
+}
+
+NSX_API char *nsx_eval_poll(uint64_t pending) {
+#ifdef NSX_RELEASE
+  (void)pending;
+  return dupString("{\"error\":\"nsx_eval is refused: this nsx library is a release build\"}");
+#else
+  if (!running) return dupString(errorJson("no such eval: " + std::to_string(pending)));
+  return onJs<char *>([&]() -> char * {
+    auto found = vm->evals.find(pending);
+    if (found == vm->evals.end()) return dupString(errorJson("no such eval: " + std::to_string(pending)));
+    if (found->second.empty()) return nullptr;
+    std::string json = std::move(found->second);
+    vm->evals.erase(found);
+    return dupString(json);
+  });
 #endif
 }
 
