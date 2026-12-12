@@ -32,6 +32,11 @@
 // x86_64-pc-windows-msvc and nsx.dll. The library links libhermesNapi from scripts/build-hermes-napi.mjs for the
 // same triple.
 //
+// On Linux the library also carries NativeScript's Linux runtime (desktop/linux/, triniwiz/linux-runtime's C interop
+// with libc and GLib metadata built in), from scripts/build-linux-runtime.mjs for the same triple. The bundle then
+// starts by naming, through __nsxNativeGlobals, every identifier it contains: the runtime makes those the metadata
+// declares globals, resolved on first read.
+//
 // --probe: the seam test's build (desktop/test/run.mjs): desktop/probe.cc in the library and `shim` in each answer.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -110,6 +115,20 @@ if (napiReceipt.hermes?.engineDigest !== hermes.receipt.engine?.binaryDigest) th
 if (napiReceipt.sources !== napiDigest()) throw new Error(`${napi} was built from other hermes-napi/ sources: ${rebuild}`);
 if (!mac && !napiReceipt.link) throw new Error(`${napi} predates its receipt's link: ${rebuild}`);
 
+// NativeScript's Linux runtime for the triple, built from these desktop/linux/ sources and the pinned, patched
+// vendor/linux-runtime (scripts/build-linux-runtime.mjs --digest).
+const linuxRuntime = (() => {
+  if (mac || windows) return null;
+  const out = resolve(homedir(), '.cache/ns-exact/linux-runtime', triple, 'out');
+  const again = 'bun scripts/build-linux-runtime.mjs';
+  if (!existsSync(resolve(out, 'receipt.json'))) throw new Error(`no NativeScript Linux runtime for ${triple} at ${out}: ${again}`);
+  const receipt = readJson(resolve(out, 'receipt.json'));
+  if (receipt.sources !== run('bun', [resolve(root, 'scripts/build-linux-runtime.mjs'), '--digest'])) {
+    throw new Error(`${out} was built from other desktop/linux/ sources, patches or linux-runtime pin: ${again}`);
+  }
+  return { library: resolve(out, receipt.library), system: receipt.system, metadata: receipt.metadata };
+})();
+
 const gen = resolve(app, '.nsx', target);
 mkdirSync(gen, { recursive: true });
 const suffixes = windows ? ['.windows', '.linux', ''] : ['.linux', ''];
@@ -168,7 +187,14 @@ const hbc = await timed('bytecode', async () => {
   });
   if (!built.success) { for (const log of built.logs) console.error(String(log)); throw new Error('bundle failed'); }
   const js = resolve(gen, 'native.bundle.js'), out = resolve(gen, 'native.hbc');
-  writeFileSync(js, await built.outputs[0].text());
+  let code = await built.outputs[0].text();
+  if (linuxRuntime) {
+    // Every identifier but a property after a dot: the runtime keeps those the metadata declares and no global has.
+    const names = [...new Set(code.match(/(?<![.\w$])[A-Za-z_$][\w$]*/g))].sort();
+    linuxRuntime.names = names.length;
+    code = `__nsxNativeGlobals(${JSON.stringify(names)});\n${code}`;
+  }
+  writeFileSync(js, code);
   run(hermesc, ['-O', '-emit-async-break-check', '-Xes6-block-scoping', '-emit-binary', '-out', out, js, '-w']);
   return out;
 });
@@ -181,7 +207,7 @@ const library = await timed('library', () => {
   mkdirSync(dir, { recursive: true });
   const flags = ['-std=c++20', '-Os', '-fPIC', '-fexceptions', '-frtti', '-fvisibility=hidden', '-DNDEBUG', '-DNAPI_VERSION=10', '-w',
     `-I${resolve(hermes.dir, 'include')}`, `-I${resolve(napi, 'include')}`, `-I${resolve(root, 'desktop')}`];
-  const sources = ['nsx_desktop.cc', ...(probe ? ['probe.cc'] : [])].map((f) => resolve(root, 'desktop', f));
+  const sources = ['nsx_desktop.cc', ...(probe ? ['probe.cc'] : []), ...(linuxRuntime ? ['linux.cc'] : [])].map((f) => resolve(root, 'desktop', f));
   const libs = ['libhermesvm_a.a', 'libjsi.a', 'libboost_context.a'].map((l) => resolve(hermes.dir, 'lib', l));
   // Off Apple, what links the VM into a shared library is the Node-API build's receipt `link` (build-hermes-napi.mjs).
   const { archives, system: systemLibs } = napiReceipt.link;
@@ -236,8 +262,9 @@ const library = await timed('library', () => {
   writeFileSync(versionScript, '{ global: nsx_*; napi_*; node_api_*; local: *; };\n');
   const file = resolve(dir, 'libnsx.so');
   run('clang++', ['-shared', '-o', file, ...objects, '-Wl,--whole-archive', napiLib, '-Wl,--no-whole-archive',
-    ...archives, '-Wl,-soname,libnsx.so', `-Wl,--version-script,${versionScript}`,
-    '-Wl,-Bsymbolic', '-Wl,--gc-sections', '-Wl,--no-undefined', ...systemLibs.map((l) => `-l${l}`)]);
+    ...archives, ...(linuxRuntime ? [linuxRuntime.library] : []), '-Wl,-soname,libnsx.so', `-Wl,--version-script,${versionScript}`,
+    '-Wl,-Bsymbolic', '-Wl,--gc-sections', '-Wl,--no-undefined', ...systemLibs.map((l) => `-l${l}`),
+    ...(linuxRuntime?.system ?? []).map((l) => `-l${l}`)]);
   return { file, binary: file };
 });
 
@@ -291,4 +318,5 @@ const exported = windows
   ? run('dumpbin', ['/nologo', '/exports', library.binary]).split('\n').map((l) => l.trim().split(/\s+/).at(-1)).filter((n) => /^(nsx|napi|node_api)_/.test(n))
   : run('nm', ['-g', '--defined-only', ...(mac ? [] : ['-D']), library.binary]).split('\n').filter((l) => / T _?(nsx|napi|node_api)_/.test(l)).map((l) => l.split(' ').at(-1).replace(/^_/, ''));
 console.log(`${modules.map((m) => m.name).join(', ')} -> ${relative(process.cwd(), pkg)} for ${triple} in ${Math.round(performance.now() - started)} ms`,
-  { bytecode: statSync(hbc).size, library: statSync(library.binary).size, shipped: bytes.length, exported: exported.length, nsx: exported.filter((n) => n.startsWith('nsx_')).length, probe, timings, ...(executable ? { executable } : {}) });
+  { bytecode: statSync(hbc).size, library: statSync(library.binary).size, shipped: bytes.length, exported: exported.length, nsx: exported.filter((n) => n.startsWith('nsx_')).length, probe,
+    ...(linuxRuntime ? { linux: { metadata: linuxRuntime.metadata.bytes, names: linuxRuntime.names } } : {}), timings, ...(executable ? { executable } : {}) });

@@ -11,10 +11,13 @@
 // - The drive checks: no runtime before the first call; a sync call inside the budget, and one past it refused; a
 //   later settled from a worker thread through Node-API, back on the library's JS thread; bytecode, not source; an
 //   announced topic asking the watching answer again; a package reached through the same shim.
+// - On Linux, where the library carries NativeScript's Linux runtime (desktop/linux/), modules/linux/native.ts calls
+//   libc, GLib and GIO by name, and a GIO async read and a GLib thread's callback are answered on the JS thread.
 //
 // usage: bun desktop/test/run.mjs [<dir>] [--target linux|windows]   (a directory a run made is reused, its app built again)
 import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const here = import.meta.dir, root = resolve(here, '../..'), exact = join(root, 'vendor/exact');
@@ -51,7 +54,8 @@ const check = (name, ok, detail) => {
 };
 check('the build carries the library beside the executable', ['nsx.framework/Versions/A/nsx', 'libnsx.so', 'nsx.dll'].some((f) => existsSync(join(binary ?? '', '..', f))), binary);
 
-const STEPS = ['probe', 'count', 'spin', 'work', 'bump', 'tick', 'package'];
+const STEPS = ['probe', 'count', 'spin', 'work', 'bump', 'tick', 'package',
+  ...(target === 'linux' && process.platform === 'linux' ? ['linux', 'glib'] : [])];
 const ops = ['clock settle', 'tree', ...STEPS.flatMap((id) => [`tap ${id}`, 'clock settle', 'tree']),
   'clock until state resources.counter.text == "count 2" within 3000', 'tree'];
 const out = timed('drive', () => run('bun', ['exact.mjs', 'agent', target, '--reset-storage', '--json', ...ops], app))
@@ -74,5 +78,18 @@ check('a later settled from a worker thread through a Node-API thread-safe funct
 check('an announced topic asked the watching answer again (changes())', text(out.at(-1), 'counter') === 'count 2', text(out.at(-1), 'counter'));
 check('a package\'s Linux implementation answered through the same shim, on the same JS thread',
   pkg?.echoed === 'from app.ts' && pkg?.jsThread === probe?.jsThread, answers.package);
-console.log(JSON.stringify({ timings, probeMs: probe?.shim?.ms, countMs: count?.shim?.ms, workMs: work?.shim?.ms }));
+const linux = parsed(answers.linux), glib = parsed(answers.glib);
+if (target === 'linux' && process.platform === 'linux') {
+  check('NativeScript\'s Linux runtime attached before the module ran, defining the globals the bundle names',
+    linux?.runtime?.installMs > 0 && linux?.runtime?.globalsDefined > 0, answers.linux);
+  check('libc, GLib and a GIO file read answered by name from the module',
+    linux?.pid > 0 && linux?.uname?.sysname === 'Linux' && linux?.user === userInfo().username && linux?.home === homedir() &&
+    linux?.file?.read === `written by ${linux?.pid}`, answers.linux);
+  check('a GIO async read and a GLib thread\'s callback were answered on the JS thread',
+    glib?.read?.read === `async from ${linux?.pid}` && glib?.read?.thread === probe?.jsThread && glib?.calledBackOn === probe?.jsThread,
+    answers.glib);
+}
+console.log(JSON.stringify({ timings, probeMs: probe?.shim?.ms, countMs: count?.shim?.ms, workMs: work?.shim?.ms,
+  ...(linux?.runtime ? { linuxCallMs: linux.shim?.ms, glibMs: glib?.shim?.ms, glibReadMs: glib?.readMs,
+    linux: { firstCallMs: linux.firstCallMs, secondCallMs: linux.secondCallMs, ...linux.runtime } } : {}) }));
 process.exit(failed ? 1 : 0);

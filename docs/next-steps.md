@@ -125,11 +125,20 @@ Each step below ends with something to drive and check. Before any device or new
   (`nsx.dll`: 3.8 MB, 1.7 MB zipped, on Windows' own ICU; first call about 4 ms).
   Linking the VM into a shared object needs two things the bundle's Linux archives lack, built for an executable
   (`-fPIE`): ICU's `putil` is recompiled `-fPIC` from the receipt's ICU commit, and terminfo is the system's
-  `libtinfo.so.6`. Ask ibex to build ICU and terminfo `-fPIC` and both go. Next: aarch64 Linux; linux-runtime's
-  `linux-napi` attached through `nsx_napi_attach`, its global-object Proxy reworked in the runtime; typings for
-  `nsx.mjs check`. A package reached from Contract by name, as on Apple, would need a Rust adapter per package as
-  each package's Linux implementation, forwarding to the same library. Windows is development only until Exact
-  links a package's `native.library` on Windows (`libraryFor` refuses it): the shim loads `nsx.dll` from beside
+  `libtinfo.so.6`. Ask ibex to build ICU and terminfo `-fPIC` and both go.
+  NativeScript's Linux runtime is attached (`desktop/linux/`, triniwiz/linux-runtime at `85cb623` with two patches,
+  134 lines added and 5 changed): on x86_64 Linux the seam test's 12 checks pass, the three new ones calling `getpid`,
+  `uname`, `g_get_user_name`, `g_get_home_dir` and a GIO file read by name, then a GIO async read and a `g_thread_new`
+  callback answered on the JS thread. Attaching costs 0.3 ms, defining the bundle's C names 0.9 ms (268 identifiers
+  asked, 19 declared); a first `getpid` 0.04 ms, the next 0.001 ms. `libnsx.so` grows from 8.1 to 9.4 MB stripped (3.4
+  to 3.9 MB zipped), 0.78 MB of it libc and GLib metadata, and now needs `libglib-2.0.so.0` and `libgobject-2.0.so.0`
+  (GLib 2.72 or later, for an ownerless-polling GMainContext). Nothing initializes GTK; each JS thread gets a
+  GMainContext and one poll thread. Next: aarch64 Linux; the generated typings (`out/typings`, 1.9 MB for libc and
+  GLib) in `nsx.mjs check`; metadata filtered to what a release bundle names (the runtime's `ns-metadata-filter`);
+  more SDK modules (D-Bus is in GIO; libnotify, libsecret) behind a flag; the patches offered upstream. A package
+  reached from Contract by name, as on Apple, would need a Rust adapter per package as each package's Linux
+  implementation, forwarding to the same library. Windows is development only until Exact links a package's
+  `native.library` on Windows (`libraryFor` refuses it): the shim loads `nsx.dll` from beside
   the executable or where the build wrote it, and a release build is refused. Besides `nsx_*` and Node-API,
   `nsx.dll` exports what its archives mark `dllexport`: about 220 Hermes symbols and the 16 `hermes_napi_*`
   entry points; nothing binds to them. The module dir there is `modules/windows`, else
