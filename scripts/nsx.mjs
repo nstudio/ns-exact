@@ -9,10 +9,10 @@
 //   bun scripts/nsx.mjs js <app dir> --target ios --serve [--port N]   serve it to a phone, rebuilt on each edit
 //   bun scripts/nsx.mjs package <package dir>      write the package's Swift adapter, apple/NSExactPackage.swift
 // Each app verb takes --target ios-sim|ios|macos (default ios-sim; ios is a device); build and js take --no-check.
-// --target android hands build and check to scripts/nsx-android.mjs, whose build takes --exact [args] to run Exact's
-// Android build after. --target linux and --target windows hand build, check and js to scripts/nsx-desktop.mjs, which
-// writes the one package that carries NativeScript onto Exact's painted hosts (--triple, --probe; Windows for
-// development); its js takes --out <file> only.
+// --target android hands build, check and js to scripts/nsx-android.mjs, whose build takes --exact [args] to run
+// Exact's Android build after. --target linux and --target windows hand build, check and js to scripts/nsx-desktop.mjs,
+// which writes the one package that carries NativeScript onto Exact's painted hosts (--triple, --probe; Windows for
+// development). Their js takes --out <file> only.
 // A module is modules/apple/native.ts, or native.ios.ts and native.macos.ts, each importing shared files.
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -43,7 +43,7 @@ if (targetName === 'linux' || targetName === 'windows') {
   process.exit(spawnSync(process.execPath, args, { stdio: 'inherit' }).status ?? 1);
 }
 if (targetName === 'android') {
-  if (!['build', 'check'].includes(verb)) throw new Error(`${verb} has no Android form; build and check do (scripts/nsx-android.mjs)`);
+  if (!['build', 'check', 'js'].includes(verb)) throw new Error(`${verb} has no Android form; build, check and js do (scripts/nsx-android.mjs)`);
   const args = [resolve(root, 'scripts/nsx-android.mjs'), verb, app, ...rest.filter((a, i) => a !== '--target' && rest[i - 1] !== '--target')];
   process.exit(spawnSync(process.execPath, args, { stdio: 'inherit' }).status ?? 1);
 }
