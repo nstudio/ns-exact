@@ -34,3 +34,8 @@
 -keep,includedescriptorclasses class <1>.<2>.<3>.<4>.<5>.<6>.<7>.<8>.<9>.<10>.<11>.<12> { *; }
 -if class exact.app.NSExactNames { int *ǀ*ǀ*ǀ*ǀ*ǀ*ǀ*ǀ*ǀ*ǀ*ǀ*ǀ*ǀ*; }
 -keep,includedescriptorclasses class <1>.<2>.<3>.<4>.<5>.<6>.<7>.<8>.<9>.<10>.<11>.<12>.<13> { *; }
+
+# A development build, whose bundle may be replaced while the app runs (DevBytecode), describes its whole classpath,
+# and scripts/nsx-android.mjs then writes NSExactNames with this one field: every class stays, whole and by name.
+-if class exact.app.NSExactNames { int development; }
+-keep class ** { *; }

@@ -20,8 +20,7 @@
 //
 // NSExactBytecode.development() says whether the runtime may replace the bundle with nsx/native.hbc from the server
 // of the development plan a development APK follows (org.nativescript.exact.DevBytecode). It is false under production
-// trust: --release, EXACT_UPDATE_TRUST=production, or Exact's --bundle, which builds production. The metadata stays
-// the build's, so reloaded code that names a class the built bundle did not finds it undefined.
+// trust: --release, EXACT_UPDATE_TRUST=production, or Exact's --bundle, which builds production.
 //
 // What JS can name is described per app, from the classes its bundle reaches on the app's release classpath (the SDK,
 // its gradle.lockfile's libraries, Exact's own host classes), by the runtime's metadata generator. Two more generated
@@ -29,6 +28,8 @@
 // hand the runtime; and NSExactNames.kt, one int field per library class described, named for the class. The runtime
 // AAR's consumer rules keep each class a field names, whole and by name, in a shrunk or obfuscated build: a name,
 // unlike a type, needs nothing on the app's compile classpath, which holds none of the libraries Exact itself brings.
+// A development build describes that whole classpath instead, and its NSExactNames has one field, `development`, for
+// which the consumer rules keep every class: reloaded code reaches what the built bundle never named.
 //
 // Exact builds into CARGO_TARGET_DIR, vendor/exact/target unless it is set.
 import { spawnSync } from 'node:child_process';
@@ -408,18 +409,20 @@ async function describe(bundle) {
   if (!existsSync(seed)) throw new Error('the metadata seed could not read the bundle');
   // Host is __nsxHost: JS reaches it as an object, never by a name the harvester could see.
   const entries = `${readFileSync(seed, 'utf8')}org.nativescript.exact:*\n`;
-  writeFileSync(resolve(work, 'whitelist.mdg'), entries);
+  // Development describes the whole classpath, as reloaded code may name what the built bundle does not.
+  if (!development) writeFileSync(resolve(work, 'whitelist.mdg'), entries);
 
   const sdk = resolve(process.env.ANDROID_HOME || resolve(homedir(), 'Library/Android/sdk'), 'platforms/android-37.2/android.jar');
   if (!existsSync(sdk)) throw new Error(`no ${sdk}: install the Android SDK platform 37.2, which Exact compiles against`);
   const libraries = classJars(await lockedClasspath(), resolve(work, 'jars'));
-  const host = /^dev\.exact[.:]/m.test(entries) ? [await exactHostJar()] : [];
+  const host = development || /^dev\.exact[.:]/m.test(entries) ? [await exactHostJar()] : [];
   writeFileSync(resolve(work, 'mdg-java-dependencies.txt'), [sdk, ...libraries, ...host].join('\n') + '\n');
   writeFileSync(resolve(work, 'mdg-java-out.txt'), '');
   writeFileSync(resolve(work, 'mdg-output-dir.txt'), resolve(work, 'out') + '\n');
   const java = process.env.JAVA_HOME ? resolve(process.env.JAVA_HOME, 'bin/java') : 'java';
-  const generated = run(java, ['-cp', generatorClasspath(), 'com.telerik.metadata.Generator', 'enforceClosure=true', `proguardOut=${resolve(work, 'closure.pro')}`], { cwd: work, maxBuffer: 1 << 28 });
-  const retained = new Set([...readFileSync(resolve(work, 'closure.pro'), 'utf8').matchAll(/^-keep class ([^\s*]+) \{ \*; \}$/gm)].map((m) => m[1]));
+  const closure = development ? [] : ['enforceClosure=true', `proguardOut=${resolve(work, 'closure.pro')}`];
+  const generated = run(java, ['-cp', generatorClasspath(), 'com.telerik.metadata.Generator', ...closure], { cwd: work, maxBuffer: 1 << 28 });
+  const retained = development ? null : new Set([...readFileSync(resolve(work, 'closure.pro'), 'utf8').matchAll(/^-keep class ([^\s*]+) \{ \*; \}$/gm)].map((m) => m[1]));
 
   const classesOf = (jar) => run('unzip', ['-Z1', jar], { maxBuffer: 1 << 28 }).split('\n')
     .filter((e) => e.endsWith('.class')).map((e) => e.slice(0, -6).replaceAll('/', '.'));
@@ -436,7 +439,7 @@ async function describe(bundle) {
     if (!classpath.has(`${pkg}.${parts[0]}`) && packages.has(pkg)) absent.add(`${pkg}.${parts[0]}`);
     for (let n = 1; n <= parts.length; n++) {
       const name = `${pkg}.${parts.slice(0, n).join('$')}`;
-      if (classpath.has(name) && !retained.has(name)) undescribed.add(name);
+      if (retained && classpath.has(name) && !retained.has(name)) undescribed.add(name);
     }
   }
   const problems = [
@@ -447,10 +450,20 @@ async function describe(bundle) {
 
   // The classes R8 sees: the SDK's are not the app's to shrink or rename, and the runtime's own rules keep com.tns
   // and org.nativescript.exact.
-  const names = [...retained].filter((c) => !platform.has(c) && !/^(com\.tns|org\.nativescript\.exact)\./.test(c)).sort();
+  if (development) {
+    write(resolve(app, 'modules/android/NSExactNames.kt'), `// Written by scripts/nsx-android.mjs for a development build, whose metadata describes the whole classpath: the
+// runtime AAR's consumer rules read this field and keep every class, so reloaded code reaches any of them. Do not edit.
+package exact.app
+
+object NSExactNames {
+    @JvmField val development: Int = 0
+}
+`);
+  }
+  const names = development ? [] : [...retained].filter((c) => !platform.has(c) && !/^(com\.tns|org\.nativescript\.exact)\./.test(c)).sort();
   const outOfReach = names.filter((c) => { const depth = c.split('.').length - 1; return depth < DEPTHS[0] || depth > DEPTHS[1]; });
   if (outOfReach.length) throw new Error(`no keep rule covers ${outOfReach.join(', ')}: the runtime's consumer rules cover package depths ${DEPTHS[0]} to ${DEPTHS[1]}`);
-  write(resolve(app, 'modules/android/NSExactNames.kt'), `// Written by scripts/nsx-android.mjs: the library classes this app's NativeScript bundle can name, each kept
+  if (!development) write(resolve(app, 'modules/android/NSExactNames.kt'), `// Written by scripts/nsx-android.mjs: the library classes this app's NativeScript bundle can name, each kept
 // whole and by name in a shrunk build by the runtime AAR's consumer rules, which read these field names. Do not edit.
 package exact.app
 
@@ -482,6 +495,7 @@ ${['nodes', 'strings', 'values'].map((name, i) => `    private val ${name} = arr
 }
 `);
   const bytes = streams.reduce((n, b) => n + b.length, 0);
+  if (development) return { summary: `the whole classpath described for development (${classpath.size} classes, ${(bytes / 1024).toFixed(0)} KB), every class kept` };
   return { summary: `${generated.match(/retained (\d+) after closure/)?.[1] ?? retained.size} classes described (${(bytes / 1024).toFixed(0)} KB), ${names.length} library classes kept by name` };
 }
 

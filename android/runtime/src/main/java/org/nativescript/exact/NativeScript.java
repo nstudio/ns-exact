@@ -100,6 +100,17 @@ public final class NativeScript {
         return nativeEvaluateBytecode(runtime.getRuntimeId(), bytecode, sourceUrl);
     }
 
+    /** {@link Host#eval}'s turn in the VM. */
+    String eval(byte[] bytecode) {
+        requireMainThread();
+        return nativeEval(runtime.getRuntimeId(), bytecode);
+    }
+
+    /** {@link Host#evalPoll}. */
+    static String evalPoll(long id) {
+        return nativeEvalPoll(id);
+    }
+
     /** Hands a Java object to JS as {@code globalThis[name]}, wrapped as NativeScript wraps any Java object. */
     public void setGlobal(String name, Object value) {
         requireMainThread();
@@ -173,6 +184,10 @@ public final class NativeScript {
     private static native String nativeEvaluate(int runtimeId, String source, String sourceUrl);
 
     private static native String nativeEvaluateBytecode(int runtimeId, byte[] bytecode, String sourceUrl);
+
+    private static native String nativeEval(int runtimeId, byte[] bytecode);
+
+    private static native String nativeEvalPoll(long id);
 
     private static native void nativeSetGlobal(int runtimeId, String name, Object value);
 }

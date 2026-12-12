@@ -12,7 +12,7 @@
   "sources": {
     "kotlin": ["."]
   },
-  "maven": ["org.nativescript.exact:runtime:0.1.0-dev.7"],
+  "maven": ["org.nativescript.exact:runtime:0.1.0-dev.8"],
   "mavenRepositories": [{ "url": "https://localhost:8743", "groups": ["org.nativescript.exact"] }],
   "class": "nsexact.deviceprobe.DeviceProbePackage"
 }
