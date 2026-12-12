@@ -1,5 +1,5 @@
 diff --git a/napi/src/globals.rs b/napi/src/globals.rs
-index 2c005ca..437295e 100644
+index 2c005ca..c46f9f3 100644
 --- a/napi/src/globals.rs
 +++ b/napi/src/globals.rs
 @@ -1,5 +1,8 @@
@@ -45,13 +45,18 @@ index 2c005ca..437295e 100644
                  if canonical != name {
                      define(canonical, value);
                  }
-@@ -160,9 +170,78 @@ pub fn install(st: &State) -> JsResult<()> {
+@@ -160,9 +170,83 @@ pub fn install(st: &State) -> JsResult<()> {
      }
      let hook = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"js_set_global_lookup".as_ptr()) };
      if hook.is_null() {
 -        js.throw("this engine can't resolve globals from metadata");
 -        return Err(Thrown);
-+        define_lazy(st, st.meta.iter().filter(|m| is_global(m.kind())).map(|m| m.js_name()));
++        // a struct or union is also a global by its C tag (`_GList` for `GList`)
++        let names = st.meta.iter().filter(|m| is_global(m.kind())).flat_map(|m| {
++            let tag = matches!(m.kind(), MetaKind::Struct | MetaKind::Union).then(|| m.name());
++            std::iter::once(m.js_name()).chain(tag)
++        });
++        define_lazy(st, names);
 +        return Ok(());
      }
      let hook: GlobalLookup = unsafe { std::mem::transmute(hook) };
