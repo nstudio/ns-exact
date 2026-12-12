@@ -1,21 +1,28 @@
 // The seam test: NativeScript on Exact's Rust native slot through the package scripts/nsx-desktop.mjs generates,
 // driven headless through the Linux host the way vendor/exact/packages/fixtures/vault/test/linux.mjs drives
 // @fixture/vault. On a Mac the Linux host is built for the Mac's own target and links the library's macOS framework.
+// With --target windows (on Windows, from a Visual Studio x64 developer prompt) it is Exact's Windows host, driven
+// headless the same way, with nsx.dll beside the executable in dist-windows/.
 //
 // - An app `exact new` made gets fixture/ (app.contract, app.ts, modules/linux/native.ts) and depends on package/,
 //   a NativeScript package with a Linux implementation in TypeScript.
 // - `nsx.mjs build --target linux --probe` writes and installs the shim package; `exact.mjs linux` builds the host.
+//   On Windows `nsx.mjs build --target windows --probe` builds the host too, and places nsx.dll.
 // - The drive checks: no runtime before the first call; a sync call inside the budget, and one past it refused; a
 //   later settled from a worker thread through Node-API, back on the library's JS thread; bytecode, not source; an
 //   announced topic asking the watching answer again; a package reached through the same shim.
 //
-// usage: bun desktop/test/run.mjs [<dir>]   (a directory a run made is reused, its app built again)
+// usage: bun desktop/test/run.mjs [<dir>] [--target linux|windows]   (a directory a run made is reused, its app built again)
 import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 const here = import.meta.dir, root = resolve(here, '../..'), exact = join(root, 'vendor/exact');
-const dir = resolve(process.argv[2] ?? join(root, '.gen/desktop-test'));
+const argv = process.argv.slice(2);
+const target = argv.includes('--target') ? argv[argv.indexOf('--target') + 1] : 'linux';
+if (!['linux', 'windows'].includes(target)) throw new Error(`unknown target ${target}: linux, windows`);
+const dirArg = argv.find((a, i) => !a.startsWith('--') && argv[i - 1] !== '--target');
+const dir = resolve(dirArg ?? join(root, '.gen/desktop-test'));
 const run = (cmd, args, cwd) => {
   const r = spawnSync(cmd, args, { cwd, encoding: 'utf8', maxBuffer: 1 << 28 });
   if (r.status !== 0) throw new Error(`${cmd} ${args.join(' ')} (exit ${r.status}):\n${r.stdout}\n${r.stderr}`);
@@ -32,20 +39,22 @@ rmSync(join(app, 'app.test.contract'), { force: true });
 const manifest = JSON.parse(readFileSync(join(app, 'package.json'), 'utf8'));
 manifest.dependencies = { ...manifest.dependencies, '@ns-exact/seam-package': `file:${join(here, 'package')}` };
 writeFileSync(join(app, 'package.json'), JSON.stringify(manifest, null, 2) + '\n');
-timed('package', () => run('bun', [join(root, 'scripts/nsx.mjs'), 'build', app, '--target', 'linux', '--probe'], root));
-const binary = timed('linux', () => run('bun', ['exact.mjs', 'linux'], app).trim().split('\n').at(-2));
+const built = timed('package', () => run('bun', [join(root, 'scripts/nsx.mjs'), 'build', app, '--target', target, '--probe'], root));
+const binary = target === 'windows'
+  ? built.match(/^Windows: (.+\.exe), nsx\.dll beside it$/m)?.[1]
+  : timed('linux', () => run('bun', ['exact.mjs', 'linux'], app).trim().split('\n').at(-2));
 
 let failed = 0;
 const check = (name, ok, detail) => {
   if (!ok) failed++;
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${ok ? '' : `\n     ${detail}`}`);
 };
-check('the build carries the library beside the executable', existsSync(join(binary, '..', 'nsx.framework/Versions/A/nsx')) || existsSync(join(binary, '..', 'libnsx.so')), binary);
+check('the build carries the library beside the executable', ['nsx.framework/Versions/A/nsx', 'libnsx.so', 'nsx.dll'].some((f) => existsSync(join(binary ?? '', '..', f))), binary);
 
 const STEPS = ['probe', 'count', 'spin', 'work', 'bump', 'tick', 'package'];
 const ops = ['clock settle', 'tree', ...STEPS.flatMap((id) => [`tap ${id}`, 'clock settle', 'tree']),
   'clock until state resources.counter.text == "count 2" within 3000', 'tree'];
-const out = timed('drive', () => run('bun', ['exact.mjs', 'agent', 'linux', '--reset-storage', '--json', ...ops], app))
+const out = timed('drive', () => run('bun', ['exact.mjs', 'agent', target, '--reset-storage', '--json', ...ops], app))
   .trim().split('\n').map((l) => JSON.parse(l));
 const text = (tree, id) => (tree?.nodes ?? []).find((n) => n.props?.testId === id)?.props?.text ?? '';
 const answers = Object.fromEntries(STEPS.map((id, i) => [id, text(out[2 + i * 3 + 2], 'last')]));

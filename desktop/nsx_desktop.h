@@ -17,6 +17,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// The library defines NSX_API as its export attribute before including this; to a caller it is empty.
+#ifndef NSX_API
+#define NSX_API
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -57,23 +62,23 @@ typedef struct NSXDesktopHost {
 // `bytecode` (copied; Hermes bytecode of bridge/runtime.ts and the modules); a later attach passes the same bytes
 // or none. Returns 0 with *error set (free with nsx_free) when the VM did not start, the bytecode differs from what
 // runs, or no such module is defined.
-uint64_t nsx_attach(const char *module, const NSXDesktopHost *host, const uint8_t *bytecode, size_t length, char **error);
-void nsx_detach(uint64_t client);
-void nsx_free(char *text);
+NSX_API uint64_t nsx_attach(const char *module, const NSXDesktopHost *host, const uint8_t *bytecode, size_t length, char **error);
+NSX_API void nsx_detach(uint64_t client);
+NSX_API void nsx_free(char *text);
 
 // Null with *error set on a refusal; otherwise a JSON string to free.
-char *nsx_call(uint64_t client, const char *request, char **error);
+NSX_API char *nsx_call(uint64_t client, const char *request, char **error);
 // Answered through the client's `reply` with `token`: status 200 and the answer as JSON, or 500 and a message.
-void nsx_later(uint64_t client, const char *request, uint64_t token);
+NSX_API void nsx_later(uint64_t client, const char *request, uint64_t token);
 
 // For a host that gave `after` and `frames`.
-void nsx_fire_after(uint64_t client, uint64_t token);
-void nsx_tick(uint64_t client, uint64_t token, double now, double seq);
+NSX_API void nsx_fire_after(uint64_t client, uint64_t token);
+NSX_API void nsx_tick(uint64_t client, uint64_t token, double now, double seq);
 
 // 1 once the VM has started.
-int nsx_running(void);
+NSX_API int nsx_running(void);
 // The calling thread's id, as the library reports threads.
-uint64_t nsx_thread_id(void);
+NSX_API uint64_t nsx_thread_id(void);
 
 // Node-API over the VM's own Hermes. `fn` runs on the JS thread, inside a handle scope, with the env: when the VM
 // starts, before any module's bytecode runs, or at once (waiting for the JS thread) when it already has. The env
@@ -81,7 +86,7 @@ uint64_t nsx_thread_id(void);
 // runtime loaded later binds to them.
 struct napi_env__;
 typedef void (*NSXNapiAttachFn)(void *ctx, struct napi_env__ *env);
-void nsx_napi_attach(NSXNapiAttachFn fn, void *ctx);
+NSX_API void nsx_napi_attach(NSXNapiAttachFn fn, void *ctx);
 
 #ifdef __cplusplus
 }

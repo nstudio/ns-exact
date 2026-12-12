@@ -18,9 +18,9 @@
 // scripts/nsx-desktop.mjs links to .../out: lib/, include/ and receipt.json.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, statfsSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from 'node:fs';
 import { arch, homedir, platform } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 const root = resolve(import.meta.dir, '..');
 const args = process.argv.slice(2);
@@ -90,7 +90,7 @@ if (!existsSync(join(src, 'include/hermes/VM/Runtime.h'))) {
   run('git', ['-c', 'advice.detachedHead=false', 'checkout', '-q', 'FETCH_HEAD'], { cwd: staging });
   rmSync(src, { recursive: true, force: true });
   mkdirSync(resolve(src, '..'), { recursive: true });
-  run('mv', [staging, src]);
+  renameSync(staging, src);
 }
 const head = run('git', ['rev-parse', 'HEAD'], { cwd: src });
 if (head !== commit) throw new Error(`${src} is at ${head}, not ${commit}`);
@@ -101,9 +101,16 @@ const flags = (bundle.receipt.build?.flags ?? []).filter((f) => f.startsWith('-D
   const sdk = f.match(/^-DHERMES_APPLE_TARGET_PLATFORM=(\w+)$/)?.[1];
   return sdk ? `-DHERMES_APPLE_TARGET_PLATFORM=${run('xcrun', ['--sdk', sdk, '--show-sdk-path'])}` : f;
 });
+// What links the bundle's VM, as its receipt tells hermes-lean-sys: its archives, in link order, and the system
+// libraries they need (ICU and terminfo on Linux, Windows' own ICU and debug helpers there). C++'s own runtime is
+// the compiler's to link; Apple's frameworks are CMakeLists.txt's.
+const directives = (bundle.receipt.linkDirectives ?? []).map((d) => d.match(/^rustc-link-lib=(?:(static|dylib|framework)=)?(.+)$/)).filter(Boolean);
+const archives = directives.filter((d) => d[1] === 'static').map((d) => d[2]);
+const systemLibs = directives.filter((d) => !d[1] || d[1] === 'dylib').map((d) => d[2]).filter((n) => !/^(c\+\+|stdc\+\+)$/.test(n));
 const work = resolve(cache, 'hermes-napi', triple), build = resolve(work, 'build'), out = resolve(work, 'out');
 step(`configuring ${build}`);
 run('cmake', ['-S', resolve(root, 'hermes-napi'), '-B', build, '-G', 'Ninja', `-DHERMES_SRC=${src}`, `-DHERMES_BUNDLE=${bundle.dir}`,
+  ...(archives.length ? [`-DHERMES_BUNDLE_ARCHIVES=${archives.join(';')}`] : []), `-DHERMES_BUNDLE_SYSTEM_LIBS=${systemLibs.join(';')}`,
   ...flags, '-DHERMES_ENABLE_TEST_SUITE=ON', '-DHERMES_ENABLE_TOOLS=ON', ...(windows ? ['-DCMAKE_C_COMPILER=cl', '-DCMAKE_CXX_COMPILER=cl'] : [])]);
 const jobs = option('--jobs');
 const targets = ['hermesNapi', 'hermesc', ...(args.includes('--no-test') ? [] : ['napi-smoke', 'NapiTests'])];
@@ -161,11 +168,53 @@ mkdirSync(resolve(out, 'include/napi'), { recursive: true });
 mkdirSync(resolve(out, 'include/c'), { recursive: true });
 cpSync(resolve(root, 'hermes-napi/napi/hermes_napi.h'), resolve(out, 'include/napi/hermes_napi.h'));
 cpSync(resolve(root, 'hermes-napi/c/hermes_napi_c.h'), resolve(out, 'include/c/hermes_napi_c.h'));
+
+// The bundle's VM linked into a shared library (scripts/nsx-desktop.mjs): its archives in order, then system
+// libraries. On Linux the bundle's ICU and terminfo were compiled for an executable (-fPIE): ICU's putil and
+// terminfo read libc's tzname, __timezone, stdout and stderr PC-relative, which a shared object cannot. So putil.cpp
+// from the receipt's ICU commit, compiled -fPIC, replaces that one member in a copy of libicuuc.a, and terminfo is
+// the system's libtinfo.so.6 (ncurses 6, on every glibc distribution) instead of the bundle's archive.
+const link = { archives: archives.map((a) => resolve(bundle.dir, 'lib', `${windows ? '' : 'lib'}${a}${windows ? '.lib' : '.a'}`)), system: systemLibs };
+if (triple.endsWith('-linux-gnu')) {
+  const icuCommit = bundle.receipt.icu?.upstream?.sourceCommit;
+  if (!/^[0-9a-f]{40}$/.test(icuCommit ?? '')) throw new Error(`${bundle.dir}'s receipt names no icu.upstream.sourceCommit`);
+  const icuSrc = resolve(cache, 'icu-src', icuCommit), common = resolve(icuSrc, 'icu4c/source/common');
+  if (!existsSync(resolve(common, 'putil.cpp'))) {
+    step(`fetching unicode-org/icu ${icuCommit.slice(0, 12)} icu4c/source/common into ${icuSrc}`);
+    const staging = `${icuSrc}.tmp`;
+    rmSync(staging, { recursive: true, force: true });
+    mkdirSync(staging, { recursive: true });
+    run('git', ['init', '-q'], { cwd: staging });
+    run('git', ['sparse-checkout', 'set', '--no-cone', '/icu4c/source/common/'], { cwd: staging });
+    run('git', ['fetch', '-q', '--depth', '1', '--filter=blob:none', 'https://github.com/unicode-org/icu.git', icuCommit], { cwd: staging });
+    run('git', ['-c', 'advice.detachedHead=false', 'checkout', '-q', 'FETCH_HEAD'], { cwd: staging });
+    rmSync(icuSrc, { recursive: true, force: true });
+    mkdirSync(resolve(icuSrc, '..'), { recursive: true });
+    renameSync(staging, icuSrc);
+  }
+  step('libicuuc.a with putil compiled -fPIC');
+  const putil = resolve(work, 'putil.ao'), icuuc = resolve(out, 'lib', 'libicuuc.a'), bundled = resolve(bundle.dir, 'lib', 'libicuuc.a');
+  run('g++', ['-std=c++17', '-O2', '-fPIC', '-DU_COMMON_IMPLEMENTATION', '-DU_STATIC_IMPLEMENTATION', '-DU_HAVE_STRTOD_L=1', '-DU_ATTRIBUTE_DEPRECATED=',
+    `-I${common}`, '-c', resolve(common, 'putil.cpp'), '-o', putil]);
+  const original = resolve(work, 'bundled', 'putil.ao');
+  rmSync(dirname(original), { recursive: true, force: true });
+  mkdirSync(dirname(original), { recursive: true });
+  run('ar', ['x', bundled, 'putil.ao'], { cwd: dirname(original) });
+  // ICU's own (strong) definitions; inline and compiler helpers vary with the compiler.
+  const symbols = (file) => run('nm', ['--defined-only', '-g', file]).split('\n').map((l) => l.trim().split(/\s+/)).filter(([, type]) => /^[TDBR]$/.test(type)).map((l) => l[2]).sort().join(' ');
+  if (symbols(putil) !== symbols(original)) throw new Error(`putil.cpp at ICU ${icuCommit} defines other symbols than the bundle's putil.ao`);
+  cpSync(bundled, icuuc);
+  run('ar', ['rs', icuuc, putil]);
+  link.archives = link.archives.map((a) => (a === bundled ? icuuc : a)).filter((a) => !a.endsWith('/libtinfo.a'));
+  if (archives.includes('tinfo')) link.system = [':libtinfo.so.6', ...link.system];
+}
+
 const receipt = {
   target: triple,
   hermes: { sourceCommit: commit, sourceRef: bundle.receipt.upstream.sourceRef, bundle: bundle.dir, engineDigest: bundle.receipt.engine?.binaryDigest },
   sources: sourcesDigest(),
   library: { path: `lib/${windows ? 'hermesNapi.lib' : 'libhermesNapi.a'}`, sha256: sha256(library), bytes: readFileSync(library).length },
+  link,
   hermescIdentity: identity,
   unitTestsPassed: tests ? Number(tests) : null,
 };

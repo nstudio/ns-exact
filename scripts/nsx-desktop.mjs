@@ -1,11 +1,11 @@
 #!/usr/bin/env bun
-// The painted-host half of nsx.mjs (Exact's Linux host; Windows when Exact links a package's library there).
+// The painted-host half of nsx.mjs: Exact's Linux host, and for development its Windows host.
 // Exact gives native code one way into these hosts, the app's one native slot: a package whose exact.json declares
 // `native`, a Rust NativeModule beside a prebuilt library. So one generated package carries all of NativeScript:
 //
-//   bun scripts/nsx-desktop.mjs build <app dir> [--target linux] [--triple <rust triple>] [--probe] [--no-install]
+//   bun scripts/nsx-desktop.mjs build <app dir> [--target linux|windows] [--triple <rust triple>] [--probe] [--no-install] [--no-build]
 //
-// writes <app>/.nsx/linux/package, @ns-exact/native-module:
+// writes <app>/.nsx/<target>/package, @ns-exact/native-module:
 //   - native/native.hbc: one Hermes bytecode file of bridge/runtime.ts, the app's own module and each NativeScript
 //     package's Linux implementation, which the shim embeds (include_bytes!);
 //   - native/lib.rs: the shim (desktop/shim/lib.rs), which routes a request to the app's module, or with
@@ -15,13 +15,22 @@
 // and names it in the app's package.json dependencies (file:), then runs bun install, which copies it in.
 //
 // The app's module is modules/linux/native.ts (native.linux.ts where there is one). A package's Linux implementation
-// is linux/native.ts in a package the app depends on directly. For Windows Exact reads modules/windows, else
-// modules/linux, and so would this; Exact links a package's library only for Apple and Linux targets today.
+// is linux/native.ts in a package the app depends on directly. Windows reads modules/windows and windows/native.ts
+// first, then the Linux ones.
+//
+// Windows is development only. Exact links a package's `native.library` only for Apple and Linux targets
+// (vendor/exact/scripts/package-libraries.mjs libraryFor), so there the package declares none: the shim loads
+// nsx.dll on first use, from beside the executable, else from where this script built it, whose path it carries. This
+// script runs the app's `bun exact.mjs windows` (not with --no-build) and puts nsx.dll beside the executable in
+// dist-windows/ (EXACT_WINDOWS_OUTPUT). Nothing packages it into a release, so --release is refused here and the shim
+// refuses to compile for EXACT_UPDATE_TRUST=production.
+// Run it from a Visual Studio x64 developer prompt (cl.exe and link.exe on PATH).
 //
 // --triple: the Exact host's target. On a Mac it is the Mac's (aarch64-apple-darwin), for the Linux host built for
 // the Mac and run headless, as Exact's own tests run it; the library is then a zipped xcframework. On Linux it is the
-// machine's own (x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu), and the library libnsx.so. The library links
-// libhermesNapi from scripts/build-hermes-napi.mjs for the same triple.
+// machine's own (x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu), and the library libnsx.so; on Windows
+// x86_64-pc-windows-msvc and nsx.dll. The library links libhermesNapi from scripts/build-hermes-napi.mjs for the
+// same triple.
 //
 // --probe: the seam test's build (desktop/test/run.mjs): desktop/probe.cc in the library and `shim` in each answer.
 import { spawnSync } from 'node:child_process';
@@ -34,24 +43,27 @@ import { pathToFileURL } from 'node:url';
 const root = resolve(import.meta.dir, '..');
 const [verb, appArg, ...rest] = process.argv.slice(2);
 if (verb !== 'build' || !appArg) {
-  console.error('usage: nsx-desktop.mjs build <app dir> [--target linux] [--triple <rust triple>] [--probe] [--no-install]');
+  console.error('usage: nsx-desktop.mjs build <app dir> [--target linux|windows] [--triple <rust triple>] [--probe] [--no-install] [--no-build]');
   process.exit(2);
 }
 const option = (name) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
 const app = resolve(appArg);
 const target = option('--target') ?? 'linux';
-if (target === 'windows') {
-  console.error('Exact links a package\'s native library only for Apple and Linux targets (vendor/exact/scripts/package-libraries.mjs libraryFor), so a Windows build has nowhere to put NativeScript yet');
+if (target !== 'linux' && target !== 'windows') throw new Error(`unknown target ${target}: linux, windows`);
+const windows = target === 'windows';
+if (windows && (rest.includes('--release') || process.env.EXACT_UPDATE_TRUST === 'production')) {
+  console.error('A release Windows build of NativeScript waits for Exact to link a package\'s native.library on Windows: it does for Apple and Linux targets only (vendor/exact/scripts/package-libraries.mjs libraryFor), so nothing would package nsx.dll. --target windows builds for development.');
   process.exit(1);
 }
-if (target !== 'linux') throw new Error(`unknown target ${target}: linux`);
 const hostTriple = {
   darwin: { arm64: 'aarch64-apple-darwin', x64: 'x86_64-apple-darwin' },
   linux: { arm64: 'aarch64-unknown-linux-gnu', x64: 'x86_64-unknown-linux-gnu' },
+  win32: { x64: 'x86_64-pc-windows-msvc' },
 }[platform()]?.[arch()];
 const triple = option('--triple') ?? hostTriple;
 if (!triple) throw new Error(`no default triple for ${platform()} ${arch()}: pass --triple`);
 if (triple !== hostTriple) throw new Error(`the library for ${triple} is built on that kind of machine; this one is ${hostTriple}`);
+if (windows !== triple.endsWith('-windows-msvc')) throw new Error(`--target ${target} builds on ${windows ? 'Windows' : 'a Mac or Linux'}; this is ${triple}`);
 const mac = triple.endsWith('-apple-darwin');
 const probe = rest.includes('--probe');
 
@@ -96,10 +108,12 @@ const rebuild = `bun scripts/build-hermes-napi.mjs --target ${triple}`;
 if (!napiReceipt) throw new Error(`no Node-API library for ${triple} at ${napi}: ${rebuild}`);
 if (napiReceipt.hermes?.engineDigest !== hermes.receipt.engine?.binaryDigest) throw new Error(`${napi} was built against another Hermes than the one Exact pins: ${rebuild}`);
 if (napiReceipt.sources !== napiDigest()) throw new Error(`${napi} was built from other hermes-napi/ sources: ${rebuild}`);
+if (!mac && !napiReceipt.link) throw new Error(`${napi} predates its receipt's link: ${rebuild}`);
 
 const gen = resolve(app, '.nsx', target);
 mkdirSync(gen, { recursive: true });
-const suffixes = [`.${target}`, ''];
+const suffixes = windows ? ['.windows', '.linux', ''] : ['.linux', ''];
+const platformDirs = windows ? ['windows', 'linux'] : ['linux'];
 const platformFile = (base) => suffixes.map((s) => `${base}${s}.ts`).find((f) => existsSync(f));
 
 // The app's own module, then each direct dependency with a Linux implementation in TypeScript. A `file:`
@@ -115,15 +129,15 @@ const installed = (name) => {
   }
 };
 const modules = [];
-const ownModule = platformFile(resolve(app, `modules/${target}/native`));
+const ownModule = platformDirs.map((d) => platformFile(resolve(app, `modules/${d}/native`))).find(Boolean);
 if (ownModule) modules.push({ name: 'app', file: ownModule });
 for (const [name, spec] of Object.entries(manifest.dependencies ?? {})) {
   if (name === SHIM) continue;
   const dir = typeof spec === 'string' && spec.startsWith('file:') ? resolve(app, spec.slice(5)) : installed(name);
-  const file = dir && platformFile(resolve(dir, target, 'native'));
+  const file = dir && platformDirs.map((d) => platformFile(resolve(dir, d, 'native'))).find(Boolean);
   if (file) modules.push({ name, file });
 }
-if (!modules.length) throw new Error(`${app} has no modules/${target}/native.ts and depends on no package with ${target}/native.ts`);
+if (!modules.length) throw new Error(`${app} has no modules/{${platformDirs}}/native.ts and depends on no package with {${platformDirs}}/native.ts`);
 
 const started = performance.now();
 const timings = {};
@@ -169,8 +183,22 @@ const library = await timed('library', () => {
     `-I${resolve(hermes.dir, 'include')}`, `-I${resolve(napi, 'include')}`, `-I${resolve(root, 'desktop')}`];
   const sources = ['nsx_desktop.cc', ...(probe ? ['probe.cc'] : [])].map((f) => resolve(root, 'desktop', f));
   const libs = ['libhermesvm_a.a', 'libjsi.a', 'libboost_context.a'].map((l) => resolve(hermes.dir, 'lib', l));
-  const icu = readdirSync(resolve(hermes.dir, 'lib')).filter((f) => /^libicu.*\.a$/.test(f) && !/^libicudata-/.test(f)).map((f) => resolve(hermes.dir, 'lib', f));
+  // Off Apple, what links the VM into a shared library is the Node-API build's receipt `link` (build-hermes-napi.mjs).
+  const { archives, system: systemLibs } = napiReceipt.link;
   const napiLib = resolve(napi, napiReceipt.library.path);
+  if (windows) {
+    // /MD: the bundle's archives are built against the dynamic CRT (their /FAILIFMISMATCH:RuntimeLibrary).
+    const objects = sources.map((s) => {
+      const o = resolve(dir, `${basename(s, '.cc')}.obj`);
+      run('cl', ['/nologo', '/std:c++20', '/O1', '/EHsc', '/GR', '/MD', '/Zc:__cplusplus', '/DNDEBUG', '/DNAPI_VERSION=10', '/w',
+        `/I${resolve(hermes.dir, 'include')}`, `/I${resolve(napi, 'include')}`, `/I${resolve(root, 'desktop')}`, '/c', s, `/Fo${o}`]);
+      return o;
+    });
+    const file = resolve(dir, 'nsx.dll');
+    run('link', ['/nologo', '/DLL', `/OUT:${file}`, `/IMPLIB:${resolve(dir, 'nsx.lib')}`, ...objects, `/WHOLEARCHIVE:${napiLib}`,
+      ...archives, ...systemLibs.map((l) => `${l}.lib`), '/OPT:REF', '/OPT:ICF']);
+    return { file, binary: file };
+  }
   if (mac) {
     const clang = ['xcrun', 'clang++', '-target', `${triple.split('-')[0].replace('aarch64', 'arm64')}-apple-macos12.0`];
     const objects = sources.map((s) => {
@@ -207,8 +235,9 @@ const library = await timed('library', () => {
   const versionScript = resolve(dir, 'nsx.map');
   writeFileSync(versionScript, '{ global: nsx_*; napi_*; node_api_*; local: *; };\n');
   const file = resolve(dir, 'libnsx.so');
-  run('clang++', ['-shared', '-o', file, ...objects, '-Wl,--whole-archive', napiLib, '-Wl,--no-whole-archive', ...libs, ...icu,
-    '-Wl,-soname,libnsx.so', `-Wl,--version-script,${versionScript}`, '-Wl,-Bsymbolic', '-Wl,--gc-sections', '-lpthread', '-ldl']);
+  run('clang++', ['-shared', '-o', file, ...objects, '-Wl,--whole-archive', napiLib, '-Wl,--no-whole-archive',
+    ...archives, '-Wl,-soname,libnsx.so', `-Wl,--version-script,${versionScript}`,
+    '-Wl,-Bsymbolic', '-Wl,--gc-sections', '-Wl,--no-undefined', ...systemLibs.map((l) => `-l${l}`)]);
   return { file, binary: file };
 });
 
@@ -218,7 +247,8 @@ const previous = existsSync(resolve(pkg, 'exact.json')) ? readJson(resolve(pkg, 
 rmSync(pkg, { recursive: true, force: true });
 mkdirSync(resolve(pkg, 'native'), { recursive: true });
 cpSync(hbc, resolve(pkg, 'native/native.hbc'));
-writeFileSync(resolve(pkg, 'native/lib.rs'), readFileSync(resolve(root, 'desktop/shim/lib.rs'), 'utf8').replace('__PROBE__', String(probe)));
+writeFileSync(resolve(pkg, 'native/lib.rs'), readFileSync(resolve(root, 'desktop/shim/lib.rs'), 'utf8').replace('__PROBE__', String(probe))
+  .replace('__NSX_DLL__', JSON.stringify(windows ? library.file : '')));
 writeFileSync(resolve(pkg, 'package.json'), JSON.stringify({
   name: SHIM,
   version: '0.0.0',
@@ -236,7 +266,7 @@ const bytes = readFileSync(library.file);
 writeFileSync(resolve(pkg, 'exact.json'), JSON.stringify({
   name: SHIM,
   version: '0.0.0',
-  native: { rust: 'native/lib.rs', class: 'NsExact', link: 'nsx', library: { ...kept, [triple]: { url: pathToFileURL(library.file).href, sha256: sha256(bytes) } } },
+  native: { rust: 'native/lib.rs', class: 'NsExact', link: 'nsx', ...(windows ? {} : { library: { ...kept, [triple]: { url: pathToFileURL(library.file).href, sha256: sha256(bytes) } } }) },
 }, null, 2) + '\n');
 
 const spec = `file:${relative(app, pkg)}`;
@@ -247,6 +277,18 @@ if (manifest.dependencies?.[SHIM] !== spec) {
 }
 if (!rest.includes('--no-install')) await timed('install', () => run('bun', ['install'], { cwd: app }));
 
-const exported = run('nm', ['-gU', library.binary]).split('\n').filter((l) => / T _?(nsx|napi|node_api)_/.test(l));
+// Windows: the app's own Exact build, then the library beside its executable.
+let executable;
+if (windows && !rest.includes('--no-build')) {
+  const built = await timed('exact', () => run('bun', ['exact.mjs', 'windows'], { cwd: app }));
+  executable = built.match(/^Windows: (.+\.exe)$/m)?.[1];
+  if (!executable) throw new Error(`bun exact.mjs windows named no executable:\n${built}`);
+  cpSync(library.file, resolve(dirname(executable), 'nsx.dll'));
+  console.log(`Windows: ${executable}, nsx.dll beside it`);
+}
+
+const exported = windows
+  ? run('dumpbin', ['/nologo', '/exports', library.binary]).split('\n').map((l) => l.trim().split(/\s+/).at(-1)).filter((n) => /^(nsx|napi|node_api)_/.test(n))
+  : run('nm', ['-g', '--defined-only', ...(mac ? [] : ['-D']), library.binary]).split('\n').filter((l) => / T _?(nsx|napi|node_api)_/.test(l)).map((l) => l.split(' ').at(-1).replace(/^_/, ''));
 console.log(`${modules.map((m) => m.name).join(', ')} -> ${relative(process.cwd(), pkg)} for ${triple} in ${Math.round(performance.now() - started)} ms`,
-  { bytecode: statSync(hbc).size, library: statSync(library.binary).size, shipped: bytes.length, exported: exported.length, nsx: exported.filter((l) => / T _?nsx_/.test(l)).length, probe, timings });
+  { bytecode: statSync(hbc).size, library: statSync(library.binary).size, shipped: bytes.length, exported: exported.length, nsx: exported.filter((n) => n.startsWith('nsx_')).length, probe, timings, ...(executable ? { executable } : {}) });

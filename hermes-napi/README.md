@@ -19,6 +19,7 @@ from their own Static Hermes builds.
 ```sh
 bun scripts/build-hermes-napi.mjs                      # this machine's target
 bun scripts/build-hermes-napi.mjs --target x86_64-unknown-linux-gnu   # on Linux x86_64
+bun scripts/build-hermes-napi.mjs                      # on Windows, from a Visual Studio x64 developer prompt
 ```
 
 It fetches facebook/hermes at the bundle receipt's `sourceCommit` (shallow, into `~/.cache/ns-exact/hermes-src`),
@@ -31,10 +32,15 @@ configures this directory with the bundle receipt's own CMake flags, builds `lib
 - `napi-smoke` runs on the bundle's VM the way NativeScript embeds Hermes: JSI's `HermesRuntime`, an env over its
   VM runtime through the C entry points, bytecode from the pinned `hermesc`, microtasks drained through JSI, then
   the embedder's teardown;
-- upstream's unit tests (all 1056, in under a second) pass, linked against the bundle's `libhermesvm_a`.
+- upstream's unit tests (all 1056, in under a second; 1053 on Windows, which builds no addon DLL for
+  `NapiModuleLoadTest`) pass, linked against the bundle's `libhermesvm_a`.
 
 `libhermesNapi` holds no VM: whatever links it links the bundle's. What a library links goes to
-`~/.cache/ns-exact/hermes-napi/<triple>/out`, with a receipt naming the bundle and these sources' digest.
+`~/.cache/ns-exact/hermes-napi/<triple>/out`, with a receipt naming the bundle and these sources' digest, and `link`:
+the archives and system libraries that link the bundle's VM into a shared library, from the receipt's
+`linkDirectives`. On Linux that is a copy of `libicuuc.a` whose `putil` is compiled `-fPIC` from the receipt's ICU
+commit, and the system's `libtinfo.so.6` for the bundle's terminfo: both of the bundle's are `-fPIE`, and read
+libc's data PC-relative, which a shared object cannot.
 
 ## What differs from upstream, and why
 
@@ -56,6 +62,8 @@ configures this directory with the bundle receipt's own CMake flags, builds `lib
 - **C entry points** (`c/hermes_napi_c.h`): `napi/hermes_napi.h` declares `hermes_napi_*` and `hermes_run_*` as C++,
   with default arguments, so Rust and C cannot link them. `hermes_napi_c_*` forward to them; `smoke/c_api.c`
   compiles the header as C.
+- **One test's array** (`NapiObjectTest`, `DefineProperties_NotObject`) has one element, of which it passes none:
+  MSVC rejects a zero-length array.
 - **Left out:** upstream's lit tests, the vendored Node.js tests and node-api-cts, `ConsoleHost` and `napi-runner`.
   `hermes_napi_compile.cpp` is kept and builds only on request (`hermesNapiCompile`).
 

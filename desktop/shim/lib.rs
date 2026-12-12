@@ -40,6 +40,7 @@ struct NsxHost {
     agent: u32,
 }
 
+#[cfg(not(windows))]
 #[link(name = "nsx")]
 extern "C" {
     fn nsx_attach(module: *const c_char, host: *const NsxHost, bytecode: *const u8, length: usize, error: *mut *mut c_char) -> u64;
@@ -50,6 +51,113 @@ extern "C" {
     fn nsx_running() -> c_int;
     fn nsx_thread_id() -> u64;
 }
+
+/// Windows loads nsx.dll on first use: Exact links a package's library only for Apple and Linux targets, so nothing
+/// carries it beside every executable a development build makes (the agent's builds run from directories of their
+/// own). It is found beside the executable, else where scripts/nsx-desktop.mjs built it. The functions keep the
+/// extern block's names and signatures; before the DLL loads, nsx_running and nsx_thread_id answer 0.
+#[cfg(windows)]
+mod nsx_dll {
+    use std::ffi::{c_char, c_int, c_void, CStr};
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    const BUILT: &str = __NSX_DLL__;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+
+    struct Api {
+        attach: unsafe extern "C" fn(*const c_char, *const super::NsxHost, *const u8, usize, *mut *mut c_char) -> u64,
+        detach: unsafe extern "C" fn(u64),
+        free: unsafe extern "C" fn(*mut c_char),
+        call: unsafe extern "C" fn(u64, *const c_char, *mut *mut c_char) -> *mut c_char,
+        later: unsafe extern "C" fn(u64, *const c_char, u64),
+        running: unsafe extern "C" fn() -> c_int,
+        thread_id: unsafe extern "C" fn() -> u64,
+    }
+
+    static API: OnceLock<Result<Api, String>> = OnceLock::new();
+
+    fn load() -> Result<Api, String> {
+        let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("nsx.dll")));
+        let path = beside.clone().filter(|p| p.is_file()).or_else(|| Some(PathBuf::from(BUILT)).filter(|p| p.is_file())).ok_or_else(|| {
+            format!("nsx.dll is neither beside the executable ({}) nor at {BUILT}", beside.map(|p| p.display().to_string()).unwrap_or_default())
+        })?;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if module.is_null() {
+            return Err(format!("{}: {}", path.display(), std::io::Error::last_os_error()));
+        }
+        let symbol = |name: &CStr| {
+            let found = unsafe { GetProcAddress(module, name.as_ptr()) };
+            if found.is_null() { Err(format!("{} exports no {}", path.display(), name.to_string_lossy())) } else { Ok(found) }
+        };
+        unsafe {
+            Ok(Api {
+                attach: std::mem::transmute(symbol(c"nsx_attach")?),
+                detach: std::mem::transmute(symbol(c"nsx_detach")?),
+                free: std::mem::transmute(symbol(c"nsx_free")?),
+                call: std::mem::transmute(symbol(c"nsx_call")?),
+                later: std::mem::transmute(symbol(c"nsx_later")?),
+                running: std::mem::transmute(symbol(c"nsx_running")?),
+                thread_id: std::mem::transmute(symbol(c"nsx_thread_id")?),
+            })
+        }
+    }
+
+    fn api() -> Option<&'static Api> {
+        API.get_or_init(load).as_ref().ok()
+    }
+
+    /// Why nsx.dll did not load, or None once it has.
+    pub fn load_error() -> Option<String> {
+        API.get_or_init(load).as_ref().err().cloned()
+    }
+
+    pub unsafe fn nsx_attach(module: *const c_char, host: *const super::NsxHost, bytecode: *const u8, length: usize, error: *mut *mut c_char) -> u64 {
+        api().map_or(0, |a| (a.attach)(module, host, bytecode, length, error))
+    }
+    pub unsafe fn nsx_detach(client: u64) {
+        if let Some(a) = api() { (a.detach)(client) }
+    }
+    pub unsafe fn nsx_free(text: *mut c_char) {
+        if let Some(a) = api() { (a.free)(text) }
+    }
+    pub unsafe fn nsx_call(client: u64, request: *const c_char, error: *mut *mut c_char) -> *mut c_char {
+        api().map_or(std::ptr::null_mut(), |a| (a.call)(client, request, error))
+    }
+    pub unsafe fn nsx_later(client: u64, request: *const c_char, token: u64) {
+        if let Some(a) = api() { (a.later)(client, request, token) }
+    }
+    pub unsafe fn nsx_running() -> c_int {
+        API.get().and_then(|r| r.as_ref().ok()).map_or(0, |a| (a.running)())
+    }
+    pub unsafe fn nsx_thread_id() -> u64 {
+        API.get().and_then(|r| r.as_ref().ok()).map_or(0, |a| (a.thread_id)())
+    }
+}
+#[cfg(windows)]
+use nsx_dll::*;
+
+/// Nothing puts nsx.dll in a Windows release, so a production build is refused here.
+#[cfg(windows)]
+const _: () = {
+    const fn production(trust: Option<&str>) -> bool {
+        match trust {
+            Some(trust) => matches!(trust.as_bytes(), b"production"),
+            None => false,
+        }
+    }
+    assert!(
+        !production(option_env!("EXACT_UPDATE_TRUST")),
+        "NativeScript on Windows builds for development only: a release waits for Exact to link a package's native.library on Windows"
+    );
+};
 
 /// Hermes bytecode of bridge/runtime.ts, the app's module and the packages' implementations.
 static BYTECODE: &[u8] = include_bytes!("native.hbc");
@@ -161,6 +269,10 @@ fn attach(shared: &Arc<Shared>, module: &str) -> Result<u64, String> {
         diag: null(),
         agent: 0,
     };
+    #[cfg(windows)]
+    if let Some(error) = load_error() {
+        return Err(error);
+    }
     let name = CString::new(module).map_err(|e| e.to_string())?;
     let mut error = null_mut();
     let client = unsafe { nsx_attach(name.as_ptr(), &host, BYTECODE.as_ptr(), BYTECODE.len(), &mut error) };
