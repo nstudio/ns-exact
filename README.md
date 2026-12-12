@@ -23,7 +23,8 @@ What this does not change, so Exact's guarantees hold:
 - **No code over the air.** Exact's signed updates carry plans and assets, not modules, and a production build
   takes no development code: a development module linked into an Exact build stamped `release` or `archive` runs
   only the bytecode built into it (no reloads, no `NSX_DEV_PATH`, no `nsx_eval`), and `nsx.mjs build` refuses a
-  development module under `EXACT_UPDATE_TRUST=production`.
+  development module under `EXACT_UPDATE_TRUST=production`. Android, Linux and Windows hold to the same
+  (below, "Development bytecode").
 - **No patches to Exact.** It links through Exact's existing `modules/apple/*.xcframework` support. NativeScript
   takes two small patches (`patches/`).
 
@@ -176,6 +177,26 @@ elsewhere: a sidecar compiles them on the Mac and the app reloads what it writes
   `nsx.mjs js <app> --out <file>` writes the bytecode there, as a new file renamed over the old.
   `nsx_eval` (`bridge/nsx.h`) runs Hermes bytecode in the module's VM, for an agent's `runOnDevice`. Both work in
   development builds only.
+
+## Development bytecode
+
+A development build runs new bytecode of its NativeScript modules in the same VM while the app runs, with Exact's
+state and the module's clients kept, so a prebuilt development app takes edits a compiler elsewhere makes. Each
+reload logs `reloaded native.ts` and announces `nsx:reload`.
+
+| Platform | Where the bytecode comes from | Written by | Refused |
+|---|---|---|---|
+| macOS, iOS Simulator | the build's own `native.hbc`, or `NSX_DEV_PATH=<file>`, polled | `nsx.mjs js <app> [--out <file>]`, `--watch` | builds stamped `release` or `archive` |
+| iPhone | `nsx.mjs js --serve`, long-polled, signed with the build's key | `nsx.mjs js <app> --target ios --serve` | the same |
+| Linux, Windows | `NSX_DEV_PATH=<file>`, read when NativeScript starts and polled | `nsx.mjs js <app> --target linux\|windows --out <file>` | `nsx.mjs build --release` (none of it in the library or shim), and a shim Exact compiles with production trust |
+| Android | `nsx/native.hbc` beside Exact's development plan URL (`EXACT_DEV_PLAN`, which only an adb launch of a development APK selects), long-polled | `nsx.mjs js <app> --target android --out <file>`, served there | a production APK (`dev.exact.development` false), or a bundle built with production trust or `--release` |
+
+A file is replaced by renaming a new one over it. Bytecode that does not run is reported and the bundle before it
+stays. On Android the long poll is `GET <url>?after=<SHA-256 of the bytecode last received>`: 200 with other
+bytecode, or 204 when there is none after a hold; it travels over a plain socket, which Android's cleartext policy
+does not govern, as Exact's own transport does (`android/dev-bytecode-test.mjs` checks the reload and both
+refusals on a device). An Android development build's metadata is still the build's, so reloaded code that names a
+class the built bundle did not finds it undefined.
 
 ## Layout
 
