@@ -160,19 +160,33 @@ bun ../../scripts/nsx.mjs js .            # after an edit to native.ts: checked 
 
 `docs/native-in-typescript.md` is the recipe an agent reads. `docs/next-steps.md` is what is left.
 
-## On a Mac without this checkout
+## On a Mac, Linux or Windows without this checkout
 
 ns-edge's Exact host is a prebuilt development app whose `app.contract`, `app.ts` and `native.ts` are edited
-elsewhere: a sidecar compiles them on the Mac and the app reloads what it writes.
+elsewhere: a sidecar compiles them on the machine the app runs on and the app reloads what it writes.
 
-- **The kit.** `bun scripts/kit.mjs` packs what the sidecar compiles with: Exact's `exact-js-bake` and what it reads
-  at run time (Exact's bake scripts, TypeScript 7, Rolldown), Hermes's compiler, Bun, and `nsx.mjs`'s `js` step,
-  with their licences, in about 50 MB. `kit.json` names its files and the environment to run them with. Before it
-  finishes, `kit.mjs` unpacks the kit elsewhere and bakes `apps/nsmac` with it.
+- **The kit.** `bun scripts/kit.mjs`, run on the kind of machine the kit is for (an Apple Silicon Mac, Linux x64 or
+  Windows x64), packs what the sidecar compiles with: Exact's `exact-js-bake` and what it reads at run time (Exact's
+  bake scripts, TypeScript 7 and Rolldown for that platform, Exact's filesystem helper), Hermes's compiler, Bun, and
+  the nsx scripts' `js` step, with their licences. On the Mac that is `nsx.mjs` (macOS, iOS Simulator) and
+  `nsx-android.mjs`; on Linux and Windows, `nsx.mjs` handing `--target linux|windows` to `nsx-desktop.mjs`, for
+  `js --no-check --out <file>` and `js --eval <file.js> --out <file>`. `kit.json` names its platform, files and the
+  environment to run them with. Before it finishes, `kit.mjs` unpacks the kit elsewhere, links the fixed path to it,
+  bakes an app with it and runs each `js` step for that machine's targets.
 - **The fixed path.** `exact-js-bake` reads its scripts, `node_modules` and `hermesc` at the absolute paths it was
-  compiled with. So, with no patch to Exact, `kit.mjs` compiles it from a copy of Exact at
-  `/private/tmp/ns-edge-exact-kit-<id>`, and whoever unpacks the kit makes that path a symlink to it. `<id>` is a
-  digest of the Exact commit, the Hermes bundle, Bun's version and these scripts, so two kits never share it.
+  compiled with. So, with no patch to Exact, `kit.mjs` compiles it from a copy of Exact at a fixed path, and whoever
+  unpacks the kit makes that path a link to it: a symlink at `/private/tmp/ns-edge-exact-kit-<id>` on the Mac and
+  `/tmp/ns-edge-exact-kit-<id>` on Linux, a directory junction (no privilege needed) at
+  `C:\ProgramData\ns-edge\exact-kit-<id>` on Windows, whose archive holds no symlinks. `<id>` is a digest of the
+  machine kind, the Exact commit, the Hermes bundle, Bun's version and the shipped scripts, so two kits never share
+  it.
+
+  | Kit | Packed | Unpacked | Cold build |
+  |---|---|---|---|
+  | darwin-arm64 | 57 MB | 145 MB | about 2 min |
+  | linux-x64 | 86 MB | 214 MB | about 50 min on a busy laptop |
+  | win32-x64 | 76 MB | 182 MB | about 50 min on a busy laptop, from a Visual Studio x64 developer prompt |
+
 - **The app's side.** A development build takes `NSX_DEV_PATH=<file>` in place of the path built into it, and
   `nsx.mjs js <app> --out <file>` writes the bytecode there, as a new file renamed over the old.
   `nsx_eval` (`bridge/nsx.h`) runs Hermes bytecode in the module's VM, for an agent's `runOnDevice`. Both work in
@@ -225,7 +239,7 @@ check the reload by file and URL, eval, and each refusal.
 | `desktop/` | The painted hosts' seam (`nsx_desktop.h`, `nsx_desktop.cc`), the shim template, and the seam test (`test/run.mjs`) |
 | `desktop/linux/` | NativeScript's Linux runtime on the library's Node-API env; `scripts/build-linux-runtime.mjs` builds it and its metadata |
 | `hermes-napi/` | Node-API on the Hermes Exact pins, from Meta's; `scripts/build-hermes-napi.mjs` builds and tests it |
-| `scripts/kit.mjs` | The toolchain kit for a Mac without this checkout; `scripts/kit-licenses/` holds the licence texts no shipped file carries |
+| `scripts/kit.mjs` | The compiler kit for a Mac, Linux or Windows without this checkout; `scripts/kit-licenses/` holds the licence texts no shipped file carries |
 | `scripts/sessions-ios.mjs` | Two sessions of `apps/nslab` in Exact's sample host: apart, then one destroyed under the other |
 | `packages/local-search` | A package implemented in TypeScript |
 | `packages/haptic-pattern` | A custom CoreHaptics pattern, which no Exact package plays; `apps/nslab` uses it |

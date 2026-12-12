@@ -83,16 +83,25 @@ const gen = resolve(app, '.nsx', 'android');
 mkdirSync(gen, { recursive: true });
 
 // The Mac's hermesc from the release Exact pins for Android, which the AAR's VM is built from: one bytecode version.
+// Found as hermes-lean-sys finds it (nsx.mjs hermesFor): its overrides, else its pin table and its cache.
 function hermesc() {
-  const support = readFileSync(resolve(root, 'vendor/exact/vendor/ibex/crates/hermes-lean-sys/build_support.rs'), 'utf8');
+  const triple = process.arch === 'arm64' ? 'aarch64-apple-darwin' : 'x86_64-apple-darwin';
+  const supportFile = resolve(root, 'vendor/exact/vendor/ibex/crates/hermes-lean-sys/build_support.rs');
+  // A compiler kit carries no pin table: its Hermes comes by HERMES_LEAN_SYS_DIR.
+  const support = existsSync(supportFile) ? readFileSync(supportFile, 'utf8') : '';
   const tag = support.match(/RELEASE_TAG: &str = "([^"]+)"/)?.[1];
-  const pin = (triple) => [...support.matchAll(/target: "([^"]+)",\s*asset: "[^"]+",\s*sha256: "([0-9a-f]{64})"/g)].find((m) => m[1] === triple)?.[2];
-  const cargo = process.env.CARGO_HOME || resolve(homedir(), '.cargo');
-  const host = resolve(cargo, 'hermes-lean-sys', tag, pin(process.arch === 'arm64' ? 'aarch64-apple-darwin' : 'x86_64-apple-darwin'));
+  const override = process.env[`HERMES_LEAN_SYS_DIR_${triple.replace(/[-.]/g, '_')}`] || process.env.HERMES_LEAN_SYS_DIR;
+  let host = override && resolve(override);
+  if (!host) {
+    const pin = [...support.matchAll(/target: "([^"]+)",\s*asset: "[^"]+",\s*sha256: "([0-9a-f]{64})"/g)].find((m) => m[1] === triple)?.[2];
+    if (!tag || !pin) throw new Error(`cannot read Exact's Hermes pin for ${triple} from ${relative(root, supportFile)}`);
+    host = resolve(process.env.CARGO_HOME || resolve(homedir(), '.cargo'), 'hermes-lean-sys', tag, pin);
+  }
   const receipt = resolve(host, 'hermes-input-receipt.json');
   if (!existsSync(receipt)) throw new Error(`no Hermes for this Mac at ${host}; build any Exact app for the Mac, or run bun scripts/exact.mjs setup in vendor/exact`);
-  const android = resolve(homedir(), '.cache/ns-exact/hermes', tag, 'aarch64-linux-android/hermes-input-receipt.json');
-  if (existsSync(android) && readJson(android).bytecode?.version !== readJson(receipt).bytecode?.version) {
+  // The AAR's Hermes receipt is where building the runtime left it, under the pinned release's tag.
+  const android = tag && resolve(homedir(), '.cache/ns-exact/hermes', tag, 'aarch64-linux-android/hermes-input-receipt.json');
+  if (android && existsSync(android) && readJson(android).bytecode?.version !== readJson(receipt).bytecode?.version) {
     throw new Error(`the Mac's hermesc writes bytecode ${readJson(receipt).bytecode?.version}, the runtime AAR's VM reads ${readJson(android).bytecode?.version}`);
   }
   return resolve(host, readJson(receipt).compiler?.binary ?? 'bin/hermesc');
