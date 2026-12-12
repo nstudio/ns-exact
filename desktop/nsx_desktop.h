@@ -5,7 +5,8 @@
 // - The library owns the one thread JavaScript runs on, started by the first nsx_attach. Every entry point may be
 //   called from any thread: nsx_attach, nsx_detach and nsx_call wait for their turn there, nsx_later queues its
 //   turn and returns. Host callbacks are made from that thread.
-// - The module's bytecode comes with the attach that starts the VM.
+// - The module's bytecode comes with the attach that starts the VM, or in a development library from a file that it
+//   watches (nsx_dev_bytecode).
 // - A painted host places no platform views, so there are no view or element entry points.
 // - Every host callback may be null; the library falls back to its own clock and timers.
 // - JavaScript has setTimeout, setInterval, clearTimeout and clearInterval, run by the JS thread's loop, or by a
@@ -78,6 +79,15 @@ NSX_API void nsx_later(uint64_t client, const char *request, uint64_t token);
 // For a host that gave `after` and `frames`.
 NSX_API void nsx_fire_after(uint64_t client, uint64_t token);
 NSX_API void nsx_tick(uint64_t client, uint64_t token, double now, double seq);
+
+// A development library only (nsx-desktop.mjs build without --release): `path` names a file of Hermes bytecode, as
+// nsx-desktop.mjs js --out writes it, that runs in place of the attach's bytecode when the VM starts, if it exists
+// then, and runs again in the same VM each time it changes, after which every client's log hears "reloaded
+// native.ts" and its `changed` "nsx:reload". The attach's bytecode still names the bundle a later attach must match.
+// Call it before the attach that starts the VM; the shim does, with NSX_DEV_PATH, unless Exact builds it with
+// production trust. Returns 0 with *error set (free with nsx_free) in a release library, for an empty path, or once
+// the VM has started.
+NSX_API int nsx_dev_bytecode(const char *path, char **error);
 
 // 1 once the VM has started.
 NSX_API int nsx_running(void);

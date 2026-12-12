@@ -4,6 +4,7 @@
 // desktop/probe.cc, through Node-API. `linux` and `glib` call libc, GLib and GIO through NativeScript's Linux
 // runtime (desktop/linux/), which a library built for Linux carries, declared by the typings generated with it.
 import { bundleStamp, defineModule } from 'nativescript-exact';
+import { reloaded } from './reload';
 import { timers } from './timers';
 
 declare const __nsxThread: () => number;
@@ -34,6 +35,8 @@ defineModule((session) => ({
         };
       case 'count':
         return { count };
+      case 'reload':
+        return { ...reloaded(), jsThread: __nsxThread() };
       case 'linux': {
         const ms = (from: number) => Math.round((session.now() - from) * 1000) / 1000;
         let began = session.now();

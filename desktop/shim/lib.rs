@@ -10,17 +10,34 @@
 //! - `later` forwards to `nsx_later`, which queues the turn and returns; the library's `reply` settles the
 //!   `NativeReply` from the JS thread.
 //! - The library's `changed` is the `Changed` the host gave `changes()`.
+//! - In a development build, NSX_DEV_PATH=<file> names bytecode the library runs in place of the bundle's and runs
+//!   again each time it changes (desktop/nsx_desktop.h `nsx_dev_bytecode`). A build made with `--release`, or by
+//!   Exact with production trust (EXACT_UPDATE_TRUST=production), runs only the bundle's.
 
 use exact_js::{json, Changed, Json, LaterHandler, NativeModule, NativeReply, NativeStorage};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Instant;
 
 /// The seam test's build: each answer carries `shim`, the threads and timings it checks.
 const PROBE: bool = __PROBE__;
+
+/// Written false by `nsx-desktop.mjs build --release`.
+const DEVELOPMENT: bool = __DEVELOPMENT__;
+
+const fn production(trust: Option<&str>) -> bool {
+    match trust {
+        Some(trust) => matches!(trust.as_bytes(), b"production"),
+        None => false,
+    }
+}
+
+/// Exact's trust for this build, read when Exact compiles the package: it may build a development package with
+/// production trust, and that build takes no development bytecode.
+const PRODUCTION: bool = production(option_env!("EXACT_UPDATE_TRUST"));
 
 type LogFn = extern "C" fn(*mut c_void, *const c_char);
 type ReplyFn = extern "C" fn(*mut c_void, u64, c_int, *const c_char);
@@ -48,6 +65,7 @@ extern "C" {
     fn nsx_free(text: *mut c_char);
     fn nsx_call(client: u64, request: *const c_char, error: *mut *mut c_char) -> *mut c_char;
     fn nsx_later(client: u64, request: *const c_char, token: u64);
+    fn nsx_dev_bytecode(path: *const c_char, error: *mut *mut c_char) -> c_int;
     fn nsx_running() -> c_int;
     fn nsx_thread_id() -> u64;
 }
@@ -77,6 +95,7 @@ mod nsx_dll {
         free: unsafe extern "C" fn(*mut c_char),
         call: unsafe extern "C" fn(u64, *const c_char, *mut *mut c_char) -> *mut c_char,
         later: unsafe extern "C" fn(u64, *const c_char, u64),
+        dev_bytecode: unsafe extern "C" fn(*const c_char, *mut *mut c_char) -> c_int,
         running: unsafe extern "C" fn() -> c_int,
         thread_id: unsafe extern "C" fn() -> u64,
     }
@@ -104,6 +123,7 @@ mod nsx_dll {
                 free: std::mem::transmute(symbol(c"nsx_free")?),
                 call: std::mem::transmute(symbol(c"nsx_call")?),
                 later: std::mem::transmute(symbol(c"nsx_later")?),
+                dev_bytecode: std::mem::transmute(symbol(c"nsx_dev_bytecode")?),
                 running: std::mem::transmute(symbol(c"nsx_running")?),
                 thread_id: std::mem::transmute(symbol(c"nsx_thread_id")?),
             })
@@ -134,6 +154,9 @@ mod nsx_dll {
     pub unsafe fn nsx_later(client: u64, request: *const c_char, token: u64) {
         if let Some(a) = api() { (a.later)(client, request, token) }
     }
+    pub unsafe fn nsx_dev_bytecode(path: *const c_char, error: *mut *mut c_char) -> c_int {
+        api().map_or(0, |a| (a.dev_bytecode)(path, error))
+    }
     pub unsafe fn nsx_running() -> c_int {
         API.get().and_then(|r| r.as_ref().ok()).map_or(0, |a| (a.running)())
     }
@@ -147,14 +170,8 @@ use nsx_dll::*;
 /// Nothing puts nsx.dll in a Windows release, so a production build is refused here.
 #[cfg(windows)]
 const _: () = {
-    const fn production(trust: Option<&str>) -> bool {
-        match trust {
-            Some(trust) => matches!(trust.as_bytes(), b"production"),
-            None => false,
-        }
-    }
     assert!(
-        !production(option_env!("EXACT_UPDATE_TRUST")),
+        !PRODUCTION,
         "NativeScript on Windows builds for development only: a release waits for Exact to link a package's native.library on Windows"
     );
 };
@@ -202,12 +219,34 @@ fn lossy<'a>(text: *const c_char) -> std::borrow::Cow<'a, str> {
     unsafe { CStr::from_ptr(text) }.to_string_lossy()
 }
 
-extern "C" fn on_log(ctx: *mut c_void, line: *const c_char) {
-    let line = lossy(line).into_owned();
+fn log(shared: &Shared, line: String) {
     eprintln!("[ns] {line}");
     if PROBE {
-        shared(ctx).logs.lock().unwrap_or_else(|e| e.into_inner()).push(line);
+        shared.logs.lock().unwrap_or_else(|e| e.into_inner()).push(line);
     }
+}
+
+extern "C" fn on_log(ctx: *mut c_void, line: *const c_char) {
+    log(shared(ctx), lossy(line).into_owned());
+}
+
+/// NSX_DEV_PATH handed to the library, or refused, once per process and before NativeScript starts.
+fn develop(shared: &Shared) {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let Some(path) = std::env::var_os("NSX_DEV_PATH").filter(|p| !p.is_empty()) else { return };
+        if PRODUCTION || !DEVELOPMENT {
+            let why = if PRODUCTION { "Exact built this app with production trust" } else { "the module was built with --release" };
+            return log(shared, format!("refused development bytecode from NSX_DEV_PATH: {why}, so it runs only the bytecode built into it"));
+        }
+        let Some(path) = path.to_str().and_then(|p| CString::new(p).ok()) else {
+            return log(shared, "NSX_DEV_PATH is not a UTF-8 path without NUL".to_owned());
+        };
+        let mut error = null_mut();
+        if unsafe { nsx_dev_bytecode(path.as_ptr(), &mut error) } == 0 {
+            log(shared, take(error));
+        }
+    });
 }
 
 extern "C" fn on_changed(ctx: *mut c_void, topic: *const c_char) {
@@ -273,6 +312,7 @@ fn attach(shared: &Arc<Shared>, module: &str) -> Result<u64, String> {
     if let Some(error) = load_error() {
         return Err(error);
     }
+    develop(shared);
     let name = CString::new(module).map_err(|e| e.to_string())?;
     let mut error = null_mut();
     let client = unsafe { nsx_attach(name.as_ptr(), &host, BYTECODE.as_ptr(), BYTECODE.len(), &mut error) };

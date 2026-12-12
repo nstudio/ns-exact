@@ -34,6 +34,8 @@ component Fixture
         text "Win32 and WinRT"
       button press=ask("winrt", "0") testId="winrt"
         text "WinRT async"
+      button press=ask("reload", "0") testId="reload"
+        text "Which bundle runs"
       text counter.text testId="counter"
       match last
         case some(answer)

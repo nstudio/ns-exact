@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <future>
 #include <map>
@@ -247,6 +248,8 @@ struct VM {
   napi_env env = nullptr;
   hermes_napi_host napiHost{};
   std::shared_ptr<OwnedBytes> bytecode;
+  // The bundle evaluated last: the attach's, or development bytecode that replaced it.
+  std::shared_ptr<OwnedBytes> live;
   std::map<uint64_t, NSXDesktopHost> clients;
   uint64_t nextClient = 1;
   // Whose turn is running: console output from JavaScript goes to its log.
@@ -658,6 +661,103 @@ void stopped() {
   vm->env = nullptr;
 }
 
+#ifndef NSX_RELEASE
+// Development bytecode (nsx_dev_bytecode): a file the library reads when the VM starts and then watches. A sidecar
+// replaces it by renaming a new file over it; a reader that caught a partial write sees the file change again.
+std::mutex &devMu() {
+  static std::mutex m;
+  return m;
+}
+std::string &devPath() {
+  static std::string path;
+  return path;
+}
+
+struct DevStamp {
+  bool exists = false;
+  std::filesystem::file_time_type time{};
+  uintmax_t size = 0;
+  bool operator==(const DevStamp &o) const { return exists == o.exists && time == o.time && size == o.size; }
+};
+
+std::filesystem::path fsPath(const std::string &utf8) {
+  return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t *>(utf8.data()), utf8.size()));
+}
+
+DevStamp stampOf(const std::string &path) {
+  DevStamp s;
+  std::error_code ec;
+  auto p = fsPath(path);
+  s.time = std::filesystem::last_write_time(p, ec);
+  if (ec) return s;
+  s.size = std::filesystem::file_size(p, ec);
+  s.exists = !ec;
+  return s;
+}
+
+// Empty when the file is missing or empty. On Windows it is opened sharing delete, so a writer can rename a new file
+// over it while it is read.
+std::shared_ptr<OwnedBytes> readDev(const std::string &path) {
+  std::vector<uint8_t> bytes;
+#if defined(_WIN32)
+  int wide = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+  std::wstring name(wide > 0 ? wide : 0, L'\0');
+  if (wide > 0) MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, name.data(), wide);
+  HANDLE file = CreateFileW(name.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return nullptr;
+  char buffer[64 * 1024];
+  DWORD read = 0;
+  while (ReadFile(file, buffer, sizeof buffer, &read, nullptr) && read) bytes.insert(bytes.end(), buffer, buffer + read);
+  CloseHandle(file);
+#else
+  FILE *file = fopen(path.c_str(), "rb");
+  if (!file) return nullptr;
+  char buffer[64 * 1024];
+  size_t read;
+  while ((read = fread(buffer, 1, sizeof buffer, file)) > 0) bytes.insert(bytes.end(), buffer, buffer + read);
+  fclose(file);
+#endif
+  if (bytes.empty()) return nullptr;
+  return std::make_shared<OwnedBytes>(std::move(bytes));
+}
+
+bool sameContent(const OwnedBytes &a, const OwnedBytes &b) { return a.size() == b.size() && memcmp(a.data(), b.data(), a.size()) == 0; }
+
+// JS thread only. Evaluates `bytes` in the running VM; the bundle that ran before stays when it throws.
+void runDev(const std::shared_ptr<OwnedBytes> &bytes, const std::string &path) {
+  if (!vm || !vm->rt || (vm->live && sameContent(*vm->live, *bytes))) return;
+  char *error = nullptr;
+  bool ok = guarded(0, &error, [&] { vm->rt->evaluateJavaScript(bytes, "native.hbc"); }, false);
+  if (!ok) {
+    report("development bytecode from " + path + " did not run, so the bundle before it still does: " + (error ? error : ""));
+    free(error);
+    return;
+  }
+  vm->live = bytes;
+  std::vector<NSXDesktopHost> hosts;
+  for (const auto &entry : vm->clients) hosts.push_back(entry.second);
+  for (const auto &h : hosts) {
+    logLine(&h, "reloaded native.ts");
+    if (h.changed) h.changed(h.ctx, "nsx:reload");
+  }
+}
+
+void watchDev(std::string path, DevStamp seen) {
+  std::thread([path, seen]() mutable {
+    for (;;) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      DevStamp now = stampOf(path);
+      if (now == seen) continue;
+      seen = now;
+      if (!now.exists) continue;
+      auto bytes = readDev(path);
+      if (bytes) post([bytes, path] { runDev(bytes, path); });
+    }
+  }).detach();
+}
+#endif
+
 // JS thread only. Makes the VM and its Node-API env, runs what attached to the env, then evaluates `bytes`.
 bool start(std::shared_ptr<OwnedBytes> bytes, std::string &error) {
   if (vm) {
@@ -702,6 +802,7 @@ bool start(std::shared_ptr<OwnedBytes> bytes, std::string &error) {
     installHost();
     vm->rt->evaluateJavaScript(bytes, "native.hbc");
     vm->rt->drainMicrotasks();
+    vm->live = bytes;
     vm->rt->instrumentation().collectGarbage("nsx modules");
     step("modules");
     char tail[120];
@@ -719,6 +820,21 @@ bool start(std::shared_ptr<OwnedBytes> bytes, std::string &error) {
     return false;
   }
   running = true;
+#ifndef NSX_RELEASE
+  // The attach's bundle runs first, so a development file that does not run leaves a working VM behind it.
+  std::string path;
+  {
+    std::lock_guard<std::mutex> lock(devMu());
+    path = devPath();
+  }
+  if (!path.empty()) {
+    DevStamp seen = stampOf(path);
+    if (seen.exists) {
+      if (auto dev = readDev(path)) runDev(dev, path);
+    }
+    watchDev(path, seen);
+  }
+#endif
   return true;
 }
 
@@ -832,6 +948,27 @@ NSX_API void nsx_tick(uint64_t client, uint64_t token, double now, double seq) {
       seam().getPropertyAsFunction(*vm->rt, "tick").call(*vm->rt, static_cast<double>(client), static_cast<double>(token), now, seq);
     });
   });
+}
+
+NSX_API int nsx_dev_bytecode(const char *path, char **error) {
+#ifdef NSX_RELEASE
+  (void)path;
+  if (error) *error = dupString("refused development bytecode: this nsx library is a release build, which runs only the bytecode built into the app");
+  return 0;
+#else
+  std::string named = path ? path : "";
+  if (named.empty()) {
+    if (error) *error = dupString("nsx_dev_bytecode: no path");
+    return 0;
+  }
+  std::lock_guard<std::mutex> lock(devMu());
+  if (running && devPath() != named) {
+    if (error) *error = dupString("nsx_dev_bytecode: NativeScript has started, so " + named + " is not watched; name it before the first attach");
+    return 0;
+  }
+  devPath() = named;
+  return 1;
+#endif
 }
 
 NSX_API int nsx_running(void) { return running ? 1 : 0; }
