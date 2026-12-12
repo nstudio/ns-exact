@@ -143,6 +143,20 @@ Each step below ends with something to drive and check. Before any device or new
   `nsx.dll` exports what its archives mark `dllexport`: about 220 Hermes symbols and the 16 `hermes_napi_*`
   entry points; nothing binds to them. The module dir there is `modules/windows`, else
   `modules/linux`.
+- **Windows.** NativeScript's Windows runtime is attached (`desktop/windows`: NativeScript/windows at `921f0f6`,
+  whose Node-API engine now carries `NSWinRT.win32`, with one patch, 42 lines added and 45 removed, so the runtime
+  compiles its own JavaScript with `napi_run_script` where eval is off, as in this VM). On Windows 11 x64 the seam
+  test's 13 checks pass, the four new ones calling `GetComputerNameW`, `GetTickCount64`, `RtlGetVersion` and
+  `MessageBeep` through `NSWinRT.win32`, reading `AnalyticsInfo.VersionInfo` and `EasClientDeviceInformation` through
+  `Windows`, and awaiting `StorageFolder.GetFolderFromPathAsync`, whose completion reaches the JS thread through its
+  message queue. Attaching costs about 31 ms, half of it compiling the runtime's JavaScript helpers from source
+  (prelude 14.5 ms, natives 15.1 ms, WinRT 1.5 ms), so the first call takes 38 ms instead of 4; a first WinRT call
+  5.2 ms (its metadata), the next 0.05 ms; a first Win32 call 0.18 ms, the next 0.001 ms. `nsx.dll` grows from 3.6
+  to 4.9 MB (1.6 to 2.2 MB zipped) and exports nothing more. Next: the helpers precompiled to bytecode with the
+  pinned `hermesc`, which takes most of the attach cost; the runtime's timers, WebSocket and module loader, which run
+  from its own event loop and are left out; the runtime's crash reporter, which replaces the process's unhandled
+  exception filter without chaining to one the host set; Windows typings for `nsx.mjs check`; offering the patch
+  upstream.
 - **Lower deployment targets:** the bundled libffi is built for iOS 26.4 and macOS 26.0; build it for the oldest
   targets Exact supports.
 - **Where the memory goes:** rebuild `apps/ab-swift-1` and `apps/ab-ns-1` for the simulator, launch each, and diff

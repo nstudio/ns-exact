@@ -1,0 +1,32 @@
+# NativeScript's Windows runtime as a static library nsx.dll links (scripts/build-ns-windows.mjs builds it, from the
+# NativeScript/windows commit pin.json names, patched with pin.json's patches).
+[package]
+name = "nsx-windows"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "lib.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+runtime = { path = "../../vendor/ns-windows/runtime", default-features = false, features = ["napi_engine"] }
+ns-windows-common = { path = "../../vendor/ns-windows/packages/common" }
+napi = { version = "2", default-features = false, features = ["napi8"] }
+
+# napi-rs reaches Node-API through function pointers loaded at run time; NativeScript's copy of napi-sys loads them
+# from the module that exports napi_*, which for this library is nsx.dll itself.
+[patch.crates-io]
+napi-sys = { path = "../../vendor/ns-windows/packages/vendor/napi-sys" }
+
+# NativeScript/windows's own release profile.
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = 3
+debug = false
+incremental = false
+
+[workspace]

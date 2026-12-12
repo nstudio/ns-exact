@@ -66,7 +66,7 @@ it loads a native module?
 |---|---|---|---|---|---|
 | iOS, macOS | [`NativeScript/runtimes`](https://github.com/NativeScript/runtimes) (`ffi/objc`) | Every Objective-C API: UIKit, AppKit, MapKit, CoreHaptics, a vendor's SDK | JSI, on the module's own copy of Exact's pinned Hermes (`docs/shared-hermes.md`) | Nothing: it links through `modules/apple/*.xcframework` | Done: `apps/atlas`, `apps/nslab`, `apps/nsmac` |
 | Android | [`NativeScript/runtimes`](https://github.com/NativeScript/runtimes) (`runtime/android/jsi`, `ffi/jni/jsi`), the backend `@nativescript/react-native` runs on Android | Every Java and Kotlin API, through JNI, from metadata built per app from its release classpath, carried in its Kotlin with the classes it names, which the runtime AAR's R8 rules keep by name | JSI, as on Apple: `tns::Runtime::Attach` takes a `jsi::Runtime` the module's own Hermes makes | Nothing: the module's native library, with its Hermes, comes from Maven (a localhost repository `scripts/nsx-android.mjs` serves until it is on Maven Central) | In progress: `apps/nsdroid` |
-| Windows | [`@nativescript/windows-napi`](https://www.npmjs.com/package/@nativescript/windows-napi) ([`NativeScript/windows`](https://github.com/NativeScript/windows)) | The Windows Runtime, .NET, and any DLL's exports (`win32.bind('kernel32.dll')`) | Node-API: a native addon for any Node-API host (Node, Bun, Deno, and the `hermes.dll` React Native for Windows loads, in NativeScript/runtimes#112) | Node-API on the Hermes that runs it (below), and a package library on Windows, which Exact links only for Apple and Linux targets today | Development only: the seam test passes on Windows 11 x64; a release waits for Exact (below) |
+| Windows | [`@nativescript/windows-napi`](https://www.npmjs.com/package/@nativescript/windows-napi) ([`NativeScript/windows`](https://github.com/NativeScript/windows)) | The Windows Runtime, .NET, and any DLL's exports (`NSWinRT.win32.bind('kernel32.dll')`) | Node-API: a native addon for any Node-API host (Node, Bun, Deno, and the `hermes.dll` React Native for Windows loads, in NativeScript/runtimes#112) | Node-API on the Hermes that runs it (below), and a package library on Windows, which Exact links only for Apple and Linux targets today | Development only: on Windows 11 x64 a module calls Win32 and the Windows Runtime through it (`desktop/windows`); a release waits for Exact (below) |
 | Linux | [`@nativescript/linux`](https://www.npmjs.com/package/@nativescript/linux) and `@nativescript/linux-napi` ([`triniwiz/linux-runtime`](https://github.com/triniwiz/linux-runtime)) | C libraries, from their headers: GTK 3 and 4, GLib, D-Bus, cairo, Pango, EGL, X11, libc | A V8 runtime, and the same runtime over Node-API (its `napi/`), on QuickJS, V8, JavaScriptCore or Hermes | Nothing: the app's one native slot (`exact.json` `native`), the one way native code reaches Exact's Linux host, holds a generated package with NativeScript's library (below) | In progress: on x86_64 Linux a module calls libc, GLib and GIO by name, synchronously and async, through the runtime's C interop inside `libnsx.so` (`desktop/test/run.mjs`); the seam alone runs in the Linux host built for the Mac. No GTK: Exact's host places no native views |
 
 Windows and Linux meet at one requirement. Both runtimes bind through Node-API, and Exact's Hermes carries none
@@ -99,6 +99,16 @@ Windows is development only. Exact links a package's `native.library` only for A
 from where the build wrote it, and the build runs the app's `bun exact.mjs windows` and puts `nsx.dll` beside the
 executable in `dist-windows/`. Nothing carries it into a release, so `--release` is refused, and the shim does not
 compile for `EXACT_UPDATE_TRUST=production`. A release waits for Exact to link a package's library on Windows.
+
+On Windows that runtime is NativeScript/windows's own (`desktop/windows`): its Node-API engine, the code behind
+`@nativescript/windows-napi`, built as a static library that `nsx.dll` links (`scripts/build-ns-windows.mjs`, from a
+pinned clone with one patch, `patches/ns-windows-*`) and attached to the library's env, not to Microsoft's
+`hermes.dll`. A module gets the globals NativeScript's Windows hosts give an app: `Windows`, the whole Windows Runtime
+from the system's own metadata (nothing generated or shipped), and `NSWinRT`, with `toPromise` and `win32`, which
+calls any DLL export typed at the call. The runtime makes the JS thread a single-threaded COM apartment with a
+DispatcherQueue, so on Windows the library's loop dispatches that thread's window messages, each batch a turn; that
+is how WinRT's completions and delegates invoked on other threads reach JavaScript. It adds 1.3 MB to `nsx.dll`
+(3.6 to 4.9 MB; 1.6 to 2.2 MB zipped).
 
 On Android, Windows and Linux, Exact paints its own pixels, so a module there reaches the platform's APIs (calls,
 laters, data, devices) rather than placing the platform's views in Exact's layout, as `modules/apple` views do. Exact
@@ -167,6 +177,7 @@ elsewhere: a sidecar compiles them on the Mac and the app reloads what it writes
 | `bridge/` | The C seam (`nsx.mm`), the JavaScript runtime (`runtime.ts`), and the Swift adapters for an app module and a package |
 | `scripts/nsx.mjs` | `check`, `js`, `build`, `package` |
 | `scripts/nsx-desktop.mjs` | `build --target linux\|windows`: the generated package that carries NativeScript onto Exact's Linux host, and Windows for development |
+| `scripts/build-ns-windows.mjs` | NativeScript's Windows runtime (`desktop/windows`) as the static library `nsx.dll` links, from the NativeScript/windows commit `desktop/windows/pin.json` names |
 | `desktop/` | The painted hosts' seam (`nsx_desktop.h`, `nsx_desktop.cc`), the shim template, and the seam test (`test/run.mjs`) |
 | `desktop/linux/` | NativeScript's Linux runtime on the library's Node-API env; `scripts/build-linux-runtime.mjs` builds it and its metadata |
 | `hermes-napi/` | Node-API on the Hermes Exact pins, from Meta's; `scripts/build-hermes-napi.mjs` builds and tests it |
@@ -186,4 +197,5 @@ elsewhere: a sidecar compiles them on the Mac and the app reloads what it writes
 
 [MIT](LICENSE), except `hermes-napi/`, Meta's and Node.js's code under their own MIT notices, and `patches/`, which
 modify Apache-2.0 [NativeScript runtimes](https://github.com/NativeScript/runtimes) sources and are
-[Apache-2.0](LICENSE-APACHE).
+[Apache-2.0](LICENSE-APACHE); `patches/ns-windows-*` modify MIT
+[NativeScript/windows](https://github.com/NativeScript/windows) sources and are MIT.
