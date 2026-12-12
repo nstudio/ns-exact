@@ -15,7 +15,7 @@ const sources: Sources = {
       started = true;
       if (op === 'package') return { text: JSON.stringify(native.call({ 'nsx:package': '@ns-exact/seam-package', name: 'echo', args: { text: 'from app.ts' } })) };
       const request = { op, ms: Number(ms) };
-      const answer = ['work', 'bump', 'tick', 'winrt', 'glib'].includes(op) ? await native.later(request) : native.call(request);
+      const answer = ['work', 'bump', 'tick', 'timers', 'winrt', 'glib'].includes(op) ? await native.later(request) : native.call(request);
       return { text: JSON.stringify(answer) };
     } catch (e: any) {
       return { text: `refused: ${e.message}` };

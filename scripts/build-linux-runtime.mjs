@@ -4,14 +4,16 @@
 //     patches/linux-runtime-*.patch), against the distribution's LLVM 17 (llvm-17-dev, libclang-17-dev, lld,
 //     libzstd-dev, libncurses-dev) in place of the LLVM build of its own that build_llvm.sh makes;
 //   - metadata for libc and GLib (GLib, GObject, GIO) from this machine's headers, and their typings;
-//   - desktop/linux/ as a static library with that metadata built in, which scripts/nsx-desktop.mjs links into
-//     libnsx.so: the metadata ships inside the library, so nothing but a new native build replaces it.
+//   - desktop/linux/ as a static library, which scripts/nsx-desktop.mjs links into libnsx.so with the metadata: all
+//     of it in a development build, and in a release only what the bundle names, filtered with linux-runtime's
+//     ns-metadata-filter from the names NativeScript's symbol analyzer (ns-metadata-symbols, at the runtimes commit
+//     scripts/setup.sh pins: vendor/ns-runtimes's, else a sparse clone here) finds in it, as nsx.mjs filters Apple's.
 //
 //   bun scripts/build-linux-runtime.mjs [--modules libc,GLib]
 //   bun scripts/build-linux-runtime.mjs --digest     the digest a build's receipt must carry to be linked
 //
 // The build goes to ~/.cache/ns-exact/linux-runtime/<triple>, and what nsx-desktop.mjs links to .../out:
-// libnsx_linux.a, metadata.bin, typings/ and receipt.json.
+// libnsx_linux.a, metadata.bin, typings/, bin/ (the two tools) and receipt.json.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -25,13 +27,18 @@ const vendor = resolve(root, 'vendor/linux-runtime');
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const PATCHES = ['linux-runtime-lazy-globals', 'linux-runtime-embed'];
 
-// The pin scripts/setup.sh checks out, desktop/linux/ and the patches: a receipt from other inputs is refused.
+const pinned = (name) => {
+  const pin = readFileSync(resolve(root, 'scripts/setup.sh'), 'utf8').match(new RegExp(`^${name}=([0-9a-f]{40})$`, 'm'))?.[1];
+  if (!pin) throw new Error(`scripts/setup.sh pins no ${name}`);
+  return pin;
+};
+
+// The pins scripts/setup.sh checks out (linux-runtime, and the runtimes the analyzer comes from), desktop/linux/ but
+// its typings, and the patches: a receipt from other inputs is refused.
 export function linuxDigest() {
-  const pin = readFileSync(resolve(root, 'scripts/setup.sh'), 'utf8').match(/^LINUX_RUNTIME_COMMIT=([0-9a-f]{40})$/m)?.[1];
-  if (!pin) throw new Error('scripts/setup.sh pins no LINUX_RUNTIME_COMMIT');
-  const hash = createHash('sha256').update(`${pin}\0`);
+  const hash = createHash('sha256').update(`${pinned('LINUX_RUNTIME_COMMIT')}\0${pinned('RUNTIMES_COMMIT')}\0`);
   const dir = resolve(root, 'desktop/linux');
-  const files = readdirSync(dir, { recursive: true }).map(String).filter((f) => !/(^|[\\/])(target|\.DS_Store)([\\/]|$)/.test(f)).sort();
+  const files = readdirSync(dir, { recursive: true }).map(String).filter((f) => !/(^|[\\/])(target|\.DS_Store)([\\/]|$)|\.d\.ts$/.test(f)).sort();
   for (const f of [...files.map((f) => resolve(dir, f)), resolve(root, 'desktop/linux.cc'), ...PATCHES.map((p) => resolve(root, `patches/${p}.patch`))]) {
     if (statSync(f).isFile()) hash.update(`${relative(root, f)}\0${sha256(readFileSync(f))}\0`);
   }
@@ -54,7 +61,7 @@ if (import.meta.main) {
   const step = (text) => console.log(`-- ${text}`);
   const started = performance.now();
 
-  const pin = readFileSync(resolve(root, 'scripts/setup.sh'), 'utf8').match(/^LINUX_RUNTIME_COMMIT=([0-9a-f]{40})$/m)[1];
+  const pin = pinned('LINUX_RUNTIME_COMMIT');
   if (run('git', ['-C', vendor, 'rev-parse', 'HEAD']).stdout.trim() !== pin) throw new Error(`vendor/linux-runtime is not at ${pin}: scripts/setup.sh`);
   for (const p of PATCHES) {
     if (spawnSync('git', ['-C', vendor, 'apply', '--reverse', '--check', resolve(root, `patches/${p}.patch`)]).status !== 0) {
@@ -99,13 +106,32 @@ if (import.meta.main) {
   const target = resolve(cache, 'target');
   const built = run('cargo', ['rustc', '--release', '--locked', '--target-dir', target, '--', '--print', 'native-static-libs'], {
     cwd: resolve(root, 'desktop/linux'),
-    env: { ...process.env, NSX_LINUX_METADATA: resolve(meta, 'metadata.bin') },
   });
   const previous = existsSync(resolve(out, 'receipt.json')) ? JSON.parse(readFileSync(resolve(out, 'receipt.json'), 'utf8')) : null;
   // Printed only when rustc ran; otherwise the last build's still holds.
   const printed = built.stderr.match(/native-static-libs: (.+)/)?.[1];
   const system = printed ? [...new Set(printed.trim().split(/\s+/).filter((f) => f.startsWith('-l')).map((f) => f.slice(2)))] : previous?.system;
   if (!system) throw new Error('cargo printed no native-static-libs and no earlier receipt has them: remove the target directory and build again');
+
+  step('release tools: ns-metadata-filter, ns-metadata-symbols');
+  run('cargo', ['build', '--release', '--locked', '-p', 'nativescript-metadata', '--bin', 'ns-metadata-filter', '--target-dir', target], { cwd: vendor });
+  const runtimesPin = pinned('RUNTIMES_COMMIT');
+  let analyzer = resolve(root, 'vendor/ns-runtimes/metadata-generator/symbol-analyzer');
+  if (!existsSync(resolve(analyzer, 'Cargo.toml')) || run('git', ['-C', analyzer, 'rev-parse', 'HEAD']).stdout.trim() !== runtimesPin) {
+    const clone = resolve(cache, 'ns-runtimes');
+    analyzer = resolve(clone, 'metadata-generator/symbol-analyzer');
+    if (spawnSync('git', ['-C', clone, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout?.trim() !== runtimesPin) {
+      rmSync(clone, { recursive: true, force: true });
+      run('git', ['clone', '--filter=blob:none', '--no-checkout', 'https://github.com/NativeScript/runtimes.git', clone]);
+      run('git', ['-C', clone, 'sparse-checkout', 'set', '--no-cone', '/metadata-generator/symbol-analyzer/']);
+      run('git', ['-C', clone, 'checkout', '--detach', runtimesPin]);
+    }
+  }
+  run('cargo', ['build', '--release', '--locked', '--manifest-path', resolve(analyzer, 'Cargo.toml'), '--target-dir', resolve(cache, 'analyzer')]);
+  rmSync(resolve(out, 'bin'), { recursive: true, force: true });
+  mkdirSync(resolve(out, 'bin'));
+  cpSync(resolve(target, 'release/ns-metadata-filter'), resolve(out, 'bin/ns-metadata-filter'));
+  cpSync(resolve(cache, 'analyzer/release/ns-metadata-symbols'), resolve(out, 'bin/ns-metadata-symbols'));
 
   cpSync(resolve(target, 'release/libnsx_linux.a'), resolve(out, 'libnsx_linux.a'));
   cpSync(resolve(meta, 'metadata.bin'), resolve(out, 'metadata.bin'));
@@ -117,6 +143,7 @@ if (import.meta.main) {
     linuxRuntime: pin,
     library: 'libnsx_linux.a',
     system,
+    tools: { filter: 'bin/ns-metadata-filter', symbols: 'bin/ns-metadata-symbols', runtimes: runtimesPin },
     metadata: { modules: modules.split(','), declarations, bytes: metadata.length, sha256: sha256(metadata) },
     llvm: run(resolve(llvmDir, 'bin/llvm-config'), ['--version']).stdout.trim(),
   };

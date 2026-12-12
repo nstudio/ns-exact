@@ -133,9 +133,14 @@ Each step below ends with something to drive and check. Before any device or new
   asked, 19 declared); a first `getpid` 0.04 ms, the next 0.001 ms. `libnsx.so` grows from 8.1 to 9.4 MB stripped (3.4
   to 3.9 MB zipped), 0.78 MB of it libc and GLib metadata, and now needs `libglib-2.0.so.0` and `libgobject-2.0.so.0`
   (GLib 2.72 or later, for an ownerless-polling GMainContext). Nothing initializes GTK; each JS thread gets a
-  GMainContext and one poll thread. Next: aarch64 Linux; the generated typings (`out/typings`, 1.9 MB for libc and
-  GLib) in `nsx.mjs check`; metadata filtered to what a release bundle names (the runtime's `ns-metadata-filter`);
-  more SDK modules (D-Bus is in GIO; libnotify, libsecret) behind a flag; the patches offered upstream. A package
+  GMainContext and one poll thread. `nsx.mjs check --target linux` type-checks modules against the typings
+  generated with the metadata (1.9 MB, `desktop/linux/interop.d.ts` for `interop`, `desktop/globals.d.ts`) in about
+  0.2 s, where the library is built (on the Mac, whose library carries no runtime, it is skipped); the fixture's
+  hand-written C declarations are gone. The metadata is linked per app (`nsx_linux_metadata`): all of it in
+  development, and in a release, as on Apple, only what the bundle names (`ns-metadata-symbols`, then the runtime's
+  `ns-metadata-filter`): the seam fixture's 783,429 bytes become 3,623, and `libnsx.so` 9.4 to 8.6 MB stripped (3.9
+  to 3.65 MB zipped); the seam test passes all 14 checks both ways (`--release`). Next: aarch64 Linux; more SDK
+  modules (D-Bus is in GIO; libnotify, libsecret) behind a flag; the patches offered upstream. A package
   reached from Contract by name, as on Apple, would need a Rust adapter per package as each package's Linux
   implementation, forwarding to the same library. Windows is development only until Exact links a package's
   `native.library` on Windows (`libraryFor` refuses it): the shim loads `nsx.dll` from beside
@@ -149,14 +154,22 @@ Each step below ends with something to drive and check. Before any device or new
   test's 13 checks pass, the four new ones calling `GetComputerNameW`, `GetTickCount64`, `RtlGetVersion` and
   `MessageBeep` through `NSWinRT.win32`, reading `AnalyticsInfo.VersionInfo` and `EasClientDeviceInformation` through
   `Windows`, and awaiting `StorageFolder.GetFolderFromPathAsync`, whose completion reaches the JS thread through its
-  message queue. Attaching costs about 31 ms, half of it compiling the runtime's JavaScript helpers from source
-  (prelude 14.5 ms, natives 15.1 ms, WinRT 1.5 ms), so the first call takes 38 ms instead of 4; a first WinRT call
-  5.2 ms (its metadata), the next 0.05 ms; a first Win32 call 0.18 ms, the next 0.001 ms. `nsx.dll` grows from 3.6
-  to 4.9 MB (1.6 to 2.2 MB zipped) and exports nothing more. Next: the helpers precompiled to bytecode with the
-  pinned `hermesc`, which takes most of the attach cost; the runtime's timers, WebSocket and module loader, which run
-  from its own event loop and are left out; the runtime's crash reporter, which replaces the process's unhandled
-  exception filter without chaining to one the host set; Windows typings for `nsx.mjs check`; offering the patch
-  upstream.
+  message queue. The runtime's own JavaScript (prelude, its natives' JS layers, the WinRT class wrapper) is compiled
+  at build time with the pinned `hermesc` and run from that bytecode (`patches/ns-windows-precompiled-functions.patch`):
+  attaching fell from about 28 ms to 1.9 ms (natives 13.2 to 0.6 ms, prelude 13.2 to 0.2 ms), the first call from
+  34 to 7 ms, Node-API's start from 3.6 to 1.0 MB; a first WinRT call about 3 ms, a first Win32 call 0.17 ms. The
+  runtime's unhandled-exception filter now hands every exception to the one it replaced first, whose verdict stands
+  (`patches/ns-windows-chain-crash-filter.patch`). `nsx.mjs check --target windows` type-checks against typings
+  NativeScript's `typings-generator` writes from the machine's WinRT metadata at build time (`windows.d.ts`, 8.5
+  MB, with `nswinrt-helpers.d.ts` and `desktop/windows/typings/nsx-windows.d.ts`), in about 0.4 s. The seam test
+  passes 17 checks. Next: the runtime's WebSocket and module loader, which run from its own event loop and are left
+  out; `nswinrt-helpers.d.ts` declares some names this host does not install (`NSWinRT.dotnet`); offering the
+  patches upstream.
+- **Timers on the painted hosts:** the library gives modules `setTimeout`, `setInterval` and their clears on its
+  JS thread's loop (Linux, Windows and the Mac-hosted path), with the Android runtime's semantics: due order, then
+  creation order; microtasks drained after each callback; extra arguments and `this`; 4 ms from the fifth nested
+  level; intervals anchored to their start. A host that gives `after` drives the timers of its client. Apple and
+  Android modules still have only `session.after`.
 - **Lower deployment targets:** the bundled libffi is built for iOS 26.4 and macOS 26.0; build it for the oldest
   targets Exact supports.
 - **Where the memory goes:** rebuild `apps/ab-swift-1` and `apps/ab-ns-1` for the simulator, launch each, and diff

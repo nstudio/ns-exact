@@ -1,7 +1,11 @@
 //! NativeScript's Linux runtime on the nsx library's Node-API env: triniwiz/linux-runtime's C interop
 //! (vendor/linux-runtime, with patches/linux-runtime-*.patch), built without an engine of its own and
-//! linked into libnsx.so with the metadata scripts/build-linux-runtime.mjs generated. desktop/linux.cc
-//! attaches `nsx_linux_install` through nsx_napi_attach, so it runs on the JS thread before any module.
+//! linked into libnsx.so. desktop/linux.cc attaches `nsx_linux_install` through nsx_napi_attach, so it
+//! runs on the JS thread before any module.
+//!
+//! The metadata is not in this library: each app's libnsx.so links it as `nsx_linux_metadata` to
+//! `nsx_linux_metadata_end` (scripts/nsx-desktop.mjs), all of what scripts/build-linux-runtime.mjs
+//! generated in a development build, and in a release only what the bundle names.
 //!
 //! What JavaScript gets:
 //! - `interop`, as in every NativeScript Linux runtime.
@@ -22,7 +26,19 @@ use std::ptr::null_mut;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
-static METADATA: &[u8] = include_bytes!(env!("NSX_LINUX_METADATA"));
+extern "C" {
+    static nsx_linux_metadata: u8;
+    static nsx_linux_metadata_end: u8;
+}
+
+fn metadata() -> &'static [u8] {
+    // SAFETY: the link places both symbols around one read-only blob, start before end.
+    unsafe {
+        let start = std::ptr::addr_of!(nsx_linux_metadata);
+        let end = std::ptr::addr_of!(nsx_linux_metadata_end);
+        std::slice::from_raw_parts(start, end.offset_from(start) as usize)
+    }
+}
 
 type ThreadsafeFunction = *mut c_void;
 type CallJs = unsafe extern "C" fn(napi_env, napi_value, *mut c_void, *mut c_void);
@@ -79,7 +95,7 @@ pub unsafe extern "C" fn nsx_linux_install(_ctx: *mut c_void, env: napi_env) {
         g_main_context_push_thread_default(context);
         g_main_context_release(context);
     }
-    let meta = match MetaFile::from_static(METADATA) {
+    let meta = match MetaFile::from_static(metadata()) {
         Ok(meta) => meta,
         Err(e) => return js.throw(&format!("NativeScript's Linux metadata: {e}")),
     };
@@ -93,7 +109,7 @@ pub unsafe extern "C" fn nsx_linux_install(_ctx: *mut c_void, env: napi_env) {
     }
     let cost = js.object();
     js.set(cost, "installMs", js.number(started.elapsed().as_secs_f64() * 1000.0));
-    js.set(cost, "metadataBytes", js.number(METADATA.len() as f64));
+    js.set(cost, "metadataBytes", js.number(metadata().len() as f64));
     js.set(global, "__nsxLinux", cost);
 }
 
