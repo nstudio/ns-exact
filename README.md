@@ -209,7 +209,8 @@ first attach after install 14 ms (22 to 36 ms; later launches 9 to 12 ms).
 compile it out or refuse it. The VM compiles no source: compile the snippet with the pinned hermesc and
 `-emit-async-break-check` (`nsx.mjs js <app> --target linux|windows --eval <file.js> --out <file>` does, naming
 its identifiers to the Linux runtime first). Apple: `nsx_eval` in bridge/nsx.h; Linux and Windows: the same pair in
-desktop/nsx_desktop.h; Android: `org.nativescript.exact.Host.eval(byte[])` and `evalPoll(long)` on the main thread
+desktop/nsx_desktop.h, which an embedder's companion reaches as the shim's `eval_bytecode` (`nsx.mjs build --target
+linux|windows --companion <file.rs>` adds a Rust module to a development build's shim and starts it with the module); Android: `org.nativescript.exact.Host.eval(byte[])` and `evalPoll(long)` on the main thread
 (`android/eval-probe` calls them in the app's process). `desktop/test/run.mjs` and `android/dev-bytecode-test.mjs`
 check the reload by file and URL, eval, and each refusal.
 
