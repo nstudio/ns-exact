@@ -10,8 +10,9 @@
 //   bun scripts/nsx.mjs package <package dir>      write the package's Swift adapter, apple/NSExactPackage.swift
 // Each app verb takes --target ios-sim|ios|macos (default ios-sim; ios is a device); build and js take --no-check.
 // --target android hands build and check to scripts/nsx-android.mjs, whose build takes --exact [args] to run Exact's
-// Android build after. --target linux and --target windows hand build and check to scripts/nsx-desktop.mjs, which writes
-// the one package that carries NativeScript onto Exact's painted hosts (--triple, --probe; Windows for development).
+// Android build after. --target linux and --target windows hand build, check and js to scripts/nsx-desktop.mjs, which
+// writes the one package that carries NativeScript onto Exact's painted hosts (--triple, --probe; Windows for
+// development); its js takes --out <file> only.
 // A module is modules/apple/native.ts, or native.ios.ts and native.macos.ts, each importing shared files.
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -37,7 +38,7 @@ if (verb === 'package') {
 }
 const targetName = rest[rest.indexOf('--target') + 1] && rest.includes('--target') ? rest[rest.indexOf('--target') + 1] : 'ios-sim';
 if (targetName === 'linux' || targetName === 'windows') {
-  if (!['build', 'check'].includes(verb)) throw new Error(`${verb} has no ${targetName} form; build and check do (scripts/nsx-desktop.mjs)`);
+  if (!['build', 'check', 'js'].includes(verb)) throw new Error(`${verb} has no ${targetName} form; build, check and js do (scripts/nsx-desktop.mjs)`);
   const args = [resolve(root, 'scripts/nsx-desktop.mjs'), verb, app, ...rest];
   process.exit(spawnSync(process.execPath, args, { stdio: 'inherit' }).status ?? 1);
 }

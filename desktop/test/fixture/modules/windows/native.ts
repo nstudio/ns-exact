@@ -3,6 +3,7 @@
 // to the library's Node-API env, declared by the typings its build generates. __nsxThread, __nsxWorker and
 // __nsxCrashFilter come from desktop/probe.cc.
 import { bundleStamp, defineModule } from 'nativescript-exact';
+import { reloaded } from '../linux/reload';
 import { timers } from '../linux/timers';
 
 declare const __nsxThread: () => number;
@@ -34,6 +35,8 @@ defineModule((session) => ({
         };
       case 'count':
         return { count };
+      case 'reload':
+        return { ...reloaded(), jsThread: __nsxThread() };
       case 'spin': {
         const until = Date.now() + Number(request.ms);
         while (Date.now() < until) { /* past the turn's budget */ }

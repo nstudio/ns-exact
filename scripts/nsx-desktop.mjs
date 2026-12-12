@@ -5,6 +5,7 @@
 //
 //   bun scripts/nsx-desktop.mjs check <app dir> [--target linux|windows] [--json]   type-check the modules; build runs it first
 //   bun scripts/nsx-desktop.mjs build <app dir> [--target linux|windows] [--triple <rust triple>] [--no-check] [--release] [--probe] [--no-install] [--no-build]
+//   bun scripts/nsx-desktop.mjs js <app dir> --out <file> [--target linux|windows] [--triple <rust triple>] [--no-check]
 //
 // writes <app>/.nsx/<target>/package, @ns-exact/native-module:
 //   - native/native.hbc: one Hermes bytecode file of bridge/runtime.ts, the app's own module and each NativeScript
@@ -14,6 +15,11 @@
 //   - exact.json: `native` naming the shim and, under `library`, the nsx library built here for the triple, by file:
 //     URL and SHA-256. Entries for other triples stay while their files do.
 // and names it in the app's package.json dependencies (file:), then runs bun install, which copies it in.
+//
+// js writes only the bundle's bytecode, as a new file renamed over <file>: what a development build launched with
+// NSX_DEV_PATH=<file> runs in place of its own and reloads in the same VM (desktop/nsx_desktop.h nsx_dev_bytecode).
+// A build with --release leaves that out of the library and the shim, and the shim refuses it when Exact builds the
+// app with production trust (EXACT_UPDATE_TRUST=production).
 //
 // The app's module is modules/linux/native.ts (native.linux.ts where there is one). A package's Linux implementation
 // is linux/native.ts in a package the app depends on directly. Windows reads modules/windows and windows/native.ts
@@ -55,11 +61,14 @@ import { inputsDigest as nsWindowsInputs } from './build-ns-windows.mjs';
 
 const root = resolve(import.meta.dir, '..');
 const [verb, appArg, ...rest] = process.argv.slice(2);
-if (!['build', 'check'].includes(verb) || !appArg) {
-  console.error('usage: nsx-desktop.mjs check|build <app dir> [--target linux|windows] [--triple <rust triple>] [--json] [--no-check] [--release] [--probe] [--no-install] [--no-build]');
+if (!['build', 'check', 'js'].includes(verb) || !appArg) {
+  console.error('usage: nsx-desktop.mjs check|build|js <app dir> [--target linux|windows] [--triple <rust triple>] [--json] [--no-check] [--release] [--probe] [--no-install] [--no-build] [--out <file>]');
   process.exit(2);
 }
 const option = (name) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
+const outFile = option('--out') && resolve(option('--out'));
+if (verb === 'js' && (!outFile || rest.includes('--release'))) throw new Error('js writes development bytecode to --out <file>, for a development build: not with --release');
+if (verb !== 'js' && outFile) throw new Error('--out is for js');
 const app = resolve(appArg);
 const target = option('--target') ?? 'linux';
 if (target !== 'linux' && target !== 'windows') throw new Error(`unknown target ${target}: linux, windows`);
@@ -267,22 +276,24 @@ const napiDigest = () => {
 };
 const napiReceipt = existsSync(resolve(napi, 'receipt.json')) ? readJson(resolve(napi, 'receipt.json')) : null;
 const rebuild = `bun scripts/build-hermes-napi.mjs --target ${triple}`;
-if (!napiReceipt) throw new Error(`no Node-API library for ${triple} at ${napi}: ${rebuild}`);
-if (napiReceipt.hermes?.engineDigest !== hermes.receipt.engine?.binaryDigest) throw new Error(`${napi} was built against another Hermes than the one Exact pins: ${rebuild}`);
-if (napiReceipt.sources !== napiDigest()) throw new Error(`${napi} was built from other hermes-napi/ sources: ${rebuild}`);
-if (!mac && !napiReceipt.link) throw new Error(`${napi} predates its receipt's link: ${rebuild}`);
+if (verb === 'build') {
+  if (!napiReceipt) throw new Error(`no Node-API library for ${triple} at ${napi}: ${rebuild}`);
+  if (napiReceipt.hermes?.engineDigest !== hermes.receipt.engine?.binaryDigest) throw new Error(`${napi} was built against another Hermes than the one Exact pins: ${rebuild}`);
+  if (napiReceipt.sources !== napiDigest()) throw new Error(`${napi} was built from other hermes-napi/ sources: ${rebuild}`);
+  if (!mac && !napiReceipt.link) throw new Error(`${napi} predates its receipt's link: ${rebuild}`);
+}
 
 // NativeScript's Windows runtime for the triple, built from this checkout's desktop/windows, pin and patches.
 const nsWindows = windows ? resolve(homedir(), '.cache/ns-exact/ns-windows', triple, 'out') : null;
 const nsWindowsReceipt = nsWindows && existsSync(resolve(nsWindows, 'receipt.json')) ? readJson(resolve(nsWindows, 'receipt.json')) : null;
-if (windows && nsWindowsReceipt?.inputs !== nsWindowsInputs()) {
+if (verb === 'build' && windows && nsWindowsReceipt?.inputs !== nsWindowsInputs()) {
   throw new Error(`${nsWindowsReceipt ? `${nsWindows} was built from other desktop/windows sources or patches` : `no NativeScript Windows runtime at ${nsWindows}`}: bun scripts/build-ns-windows.mjs`);
 }
 
 // NativeScript's Linux runtime for the triple, built from these desktop/linux/ sources and the pinned, patched
 // vendor/linux-runtime (scripts/build-linux-runtime.mjs --digest).
 const linuxRuntime = (() => {
-  if (mac || windows) return null;
+  if (mac || windows || verb !== 'build') return null;
   const out = resolve(homedir(), '.cache/ns-exact/linux-runtime', triple, 'out');
   const again = 'bun scripts/build-linux-runtime.mjs';
   if (!existsSync(resolve(out, 'receipt.json'))) throw new Error(`no NativeScript Linux runtime for ${triple} at ${out}: ${again}`);
@@ -326,16 +337,27 @@ const hbc = await timed('bytecode', async () => {
   if (!built.success) { for (const log of built.logs) console.error(String(log)); throw new Error('bundle failed'); }
   const js = resolve(gen, 'native.bundle.js'), out = resolve(gen, 'native.hbc');
   let code = await built.outputs[0].text();
-  if (linuxRuntime) {
+  // On Linux the library carries NativeScript's Linux runtime.
+  if (!mac && !windows) {
     // Every identifier but a property after a dot: the runtime keeps those the metadata declares and no global has.
     const names = [...new Set(code.match(/(?<![.\w$])[A-Za-z_$][\w$]*/g))].sort();
-    linuxRuntime.names = names.length;
+    if (linuxRuntime) linuxRuntime.names = names.length;
     code = `__nsxNativeGlobals(${JSON.stringify(names)});\n${code}`;
   }
   writeFileSync(js, code);
   run(hermesc, ['-O', '-emit-async-break-check', '-Xes6-block-scoping', '-emit-binary', '-out', out, js, '-w']);
   return out;
 });
+
+if (verb === 'js') {
+  const staging = `${outFile}.${process.pid}.tmp`;
+  mkdirSync(dirname(outFile), { recursive: true });
+  cpSync(hbc, staging);
+  renameSync(staging, outFile);
+  console.log(`${modules.map((m) => m.name).join(', ')} -> ${relative(process.cwd(), outFile) || outFile} for ${triple} in ${Math.round(performance.now() - started)} ms`,
+    { bytecode: statSync(outFile).size, ...(checkMs === undefined ? {} : { checkMs }), timings });
+  process.exit(0);
+}
 
 // The metadata libnsx.so links, as desktop/linux/src/lib.rs's nsx_linux_metadata. A development build carries all of
 // it, so a bytecode-only reload can name any declaration. A release keeps what the bundle names and the structs and
@@ -357,7 +379,7 @@ const metadata = linuxRuntime && await timed('metadata', () => {
 const library = await timed('library', () => {
   const dir = resolve(gen, triple);
   mkdirSync(dir, { recursive: true });
-  const flags = ['-std=c++20', '-Os', '-fPIC', '-fexceptions', '-frtti', '-fvisibility=hidden', '-DNDEBUG', '-DNAPI_VERSION=10', '-w',
+  const flags = ['-std=c++20', '-Os', '-fPIC', '-fexceptions', '-frtti', '-fvisibility=hidden', '-DNDEBUG', '-DNAPI_VERSION=10', ...(dev ? [] : ['-DNSX_RELEASE']), '-w',
     `-I${resolve(hermes.dir, 'include')}`, `-I${resolve(napi, 'include')}`, `-I${resolve(root, 'desktop')}`];
   const sources = ['nsx_desktop.cc', ...(windows ? ['windows.cc'] : []), ...(probe ? ['probe.cc'] : []), ...(linuxRuntime ? ['linux.cc'] : [])].map((f) => resolve(root, 'desktop', f));
   const libs = ['libhermesvm_a.a', 'libjsi.a', 'libboost_context.a'].map((l) => resolve(hermes.dir, 'lib', l));
@@ -368,7 +390,7 @@ const library = await timed('library', () => {
     // /MD: the bundle's archives are built against the dynamic CRT (their /FAILIFMISMATCH:RuntimeLibrary).
     const objects = sources.map((s) => {
       const o = resolve(dir, `${basename(s, '.cc')}.obj`);
-      run('cl', ['/nologo', '/std:c++20', '/O1', '/EHsc', '/GR', '/MD', '/Zc:__cplusplus', '/DNDEBUG', '/DNAPI_VERSION=10', '/w',
+      run('cl', ['/nologo', '/std:c++20', '/O1', '/EHsc', '/GR', '/MD', '/Zc:__cplusplus', '/DNDEBUG', '/DNAPI_VERSION=10', ...(dev ? [] : ['/DNSX_RELEASE']), '/w',
         `/I${resolve(hermes.dir, 'include')}`, `/I${resolve(napi, 'include')}`, `/I${resolve(root, 'desktop')}`, '/c', s, `/Fo${o}`]);
       return o;
     });
@@ -436,7 +458,7 @@ const previous = existsSync(resolve(pkg, 'exact.json')) ? readJson(resolve(pkg, 
 rmSync(pkg, { recursive: true, force: true });
 mkdirSync(resolve(pkg, 'native'), { recursive: true });
 cpSync(hbc, resolve(pkg, 'native/native.hbc'));
-writeFileSync(resolve(pkg, 'native/lib.rs'), readFileSync(resolve(root, 'desktop/shim/lib.rs'), 'utf8').replace('__PROBE__', String(probe))
+writeFileSync(resolve(pkg, 'native/lib.rs'), readFileSync(resolve(root, 'desktop/shim/lib.rs'), 'utf8').replace('__PROBE__', String(probe)).replace('__DEVELOPMENT__', String(dev))
   .replace('__NSX_DLL__', JSON.stringify(windows ? library.file : '')));
 writeFileSync(resolve(pkg, 'package.json'), JSON.stringify({
   name: SHIM,
