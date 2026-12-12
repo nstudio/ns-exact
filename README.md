@@ -185,7 +185,7 @@ elsewhere: a sidecar compiles them on the machine the app runs on and the app re
   |---|---|---|---|
   | darwin-arm64 | 57 MB | 145 MB | about 2 min |
   | linux-x64 | 86 MB | 214 MB | about 50 min on a busy laptop |
-  | win32-x64 | 76 MB | 182 MB | about 50 min on a busy laptop, from a Visual Studio x64 developer prompt |
+  | win32-x64 | 81 MB | 190 MB | about 30 min on a busy laptop, from a Visual Studio x64 developer prompt; it carries the Visual C++ runtime DLLs (Microsoft's redistributable files) beside its executables |
 
 - **The app's side.** A development build takes `NSX_DEV_PATH=<file>` in place of the path built into it, and
   `nsx.mjs js <app> --out <file>` writes the bytecode there, as a new file renamed over the old.
