@@ -1,0 +1,21 @@
+# NativeScript/windows's WinRT typings generator (typings-generator/, what `ns typings windows` runs), built from the
+# pinned checkout by scripts/build-ns-windows.mjs, which writes the Windows typings with it. Its own manifest: the
+# checkout's workspace names members its sparse checkout leaves out.
+[package]
+name = "nsx-windows-typings"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "typings-generator"
+path = "../../../vendor/ns-windows/typings-generator/src/main.rs"
+
+[dependencies]
+metadata = { path = "../../../vendor/ns-windows/metadata" }
+parking_lot = "0.12"
+regex = "1.10"
+zip = "2"
+windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_System_WinRT_Metadata"] }
+
+[workspace]
