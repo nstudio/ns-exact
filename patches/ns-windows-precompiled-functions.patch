@@ -1,0 +1,45 @@
+diff --git a/runtime/src/napi_engine/value.rs b/runtime/src/napi_engine/value.rs
+index c74c19d..6a7bb8e 100644
+--- a/runtime/src/napi_engine/value.rs
++++ b/runtime/src/napi_engine/value.rs
+@@ -388,6 +388,18 @@ pub(crate) fn clear_pending_exception(env: &Env) {
+     }
+ }
+ 
++/// An embedder's functions compiled ahead of time: given the source `compile_function` would
++/// compile, `(function anonymous(<params>\n) {\n<body>\n})`, the function it evaluates to, or None
++/// to compile it from source.
++pub type Precompiled = fn(&Env, &str) -> napi::Result<Option<JsFunction>>;
++
++static PRECOMPILED: std::sync::OnceLock<Precompiled> = std::sync::OnceLock::new();
++
++/// Once, before anything is installed.
++pub fn set_precompiled(lookup: Precompiled) {
++    let _ = PRECOMPILED.set(lookup);
++}
++
+ /// `new Function(...params, body)`. An engine run with eval disabled (as an embedder may) refuses the
+ /// `Function` constructor but not `napi_run_script`, the embedder's own entry point, which then compiles it
+ /// instead. The constructor comes first: not every engine shim provides `napi_run_script`.
+@@ -395,6 +407,12 @@ pub(crate) fn compile_function(env: &Env, params: &[&str], body: &str) -> napi::
+     thread_local! {
+         static CONSTRUCTOR_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+     }
++    let source = format!("(function anonymous({}\n) {{\n{}\n}})", params.join(","), body);
++    if let Some(lookup) = PRECOMPILED.get() {
++        if let Some(f) = lookup(env, &source)? {
++            return Ok(f);
++        }
++    }
+     if !CONSTRUCTOR_REFUSED.with(|r| r.get()) {
+         let constructor: JsFunction = env.get_global()?.get_named_property("Function")?;
+         let mut args = Vec::with_capacity(params.len() + 1);
+@@ -410,7 +428,7 @@ pub(crate) fn compile_function(env: &Env, params: &[&str], body: &str) -> napi::
+             }
+         }
+     }
+-    let source = env.create_string(&format!("(function anonymous({}\n) {{\n{}\n}})", params.join(","), body))?;
++    let source = env.create_string(&source)?;
+     let mut result: sys::napi_value = std::ptr::null_mut();
+     let status = unsafe { sys::napi_run_script(env.raw(), source.raw(), &mut result) };
+     if status != sys::Status::napi_ok || result.is_null() {

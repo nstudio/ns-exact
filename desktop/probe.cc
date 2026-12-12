@@ -5,11 +5,21 @@
 // - __nsxThread(): the calling thread's id.
 // - __nsxWorker(ms, done): a thread of its own sleeps `ms`, then calls done(itsThreadId) through a thread-safe
 //   function, which re-enters JavaScript as a turn on the JS thread, as a native API's completion would.
+// - On Windows, __nsxCrashFilter(): hands the process's unhandled-exception filter a made-up exception that the
+//   probe's own filter, installed when the library loads (before any runtime attaches, as a host's crash reporter
+//   would be), resumes. Answers { replaced, forwarded, verdict }: whether the filter now installed is another, how
+//   many times it passed the exception to the probe's, and what it returned. Nothing is raised, so nothing crashes.
 #include "c/hermes_napi_c.h"
 #include "nsx_desktop.h"
 
 #include <chrono>
 #include <thread>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -57,6 +67,45 @@ napi_value worker(napi_env env, napi_callback_info info) {
   return nullptr;
 }
 
+#ifdef _WIN32
+// The customer bit set: no system exception has this code.
+constexpr DWORD kMadeUp = 0xE0C5F17E;
+LPTOP_LEVEL_EXCEPTION_FILTER before = nullptr;
+LONG forwarded = 0;
+
+LONG WINAPI filter(EXCEPTION_POINTERS *info) {
+  if (info && info->ExceptionRecord && info->ExceptionRecord->ExceptionCode == kMadeUp) {
+    forwarded++;
+    return EXCEPTION_CONTINUE_EXECUTION;
+  }
+  return before ? before(info) : EXCEPTION_CONTINUE_SEARCH;
+}
+
+const bool filtering = (before = SetUnhandledExceptionFilter(filter), true);
+
+napi_value crashFilter(napi_env env, napi_callback_info) {
+  // The installed filter is only read by replacing it, so it is put straight back.
+  LPTOP_LEVEL_EXCEPTION_FILTER top = SetUnhandledExceptionFilter(nullptr);
+  SetUnhandledExceptionFilter(top);
+  EXCEPTION_RECORD record{};
+  record.ExceptionCode = kMadeUp;
+  CONTEXT context{};
+  RtlCaptureContext(&context);
+  EXCEPTION_POINTERS pointers{&record, &context};
+  LONG was = forwarded;
+  LONG verdict = top ? top(&pointers) : EXCEPTION_CONTINUE_SEARCH;
+  napi_value answer, value;
+  napi_create_object(env, &answer);
+  napi_get_boolean(env, top != nullptr && top != filter, &value);
+  napi_set_named_property(env, answer, "replaced", value);
+  napi_create_int32(env, forwarded - was, &value);
+  napi_set_named_property(env, answer, "forwarded", value);
+  napi_create_int32(env, verdict, &value);
+  napi_set_named_property(env, answer, "verdict", value);
+  return answer;
+}
+#endif
+
 void install(void *, napi_env env) {
   napi_value global, fn;
   napi_get_global(env, &global);
@@ -64,6 +113,10 @@ void install(void *, napi_env env) {
   napi_set_named_property(env, global, "__nsxThread", fn);
   napi_create_function(env, "__nsxWorker", NAPI_AUTO_LENGTH, worker, nullptr, &fn);
   napi_set_named_property(env, global, "__nsxWorker", fn);
+#ifdef _WIN32
+  napi_create_function(env, "__nsxCrashFilter", NAPI_AUTO_LENGTH, crashFilter, nullptr, &fn);
+  napi_set_named_property(env, global, "__nsxCrashFilter", fn);
+#endif
 }
 
 const bool attached = (nsx_napi_attach(install, nullptr), true);
