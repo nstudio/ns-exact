@@ -170,6 +170,18 @@ Each step below ends with something to drive and check. Before any device or new
   creation order; microtasks drained after each callback; extra arguments and `this`; 4 ms from the fifth nested
   level; intervals anchored to their start. A host that gives `after` drives the timers of its client. Apple and
   Android modules still have only `session.after`.
+- **Development bytecode on Android, Linux and Windows** (README, "Development bytecode"): a development build
+  runs new bytecode in the same VM while the app runs, with Exact's state kept, so ns-edge can ship prebuilt players
+  fed by a compiler beside them. Linux and Windows take `NSX_DEV_PATH=<file>` (`nsx.mjs js --target linux|windows
+  --out <file>`); the seam test swaps a second bundle in mid-drive and passes 18 checks on x86_64 Linux, 19 on
+  Windows 11 and 15 on the Mac-hosted path, and with `--release` refuses it (17, 14). A shim Exact compiles with
+  production trust references no `nsx_dev_bytecode`. Android follows Exact's own dev loop: `nsx/native.hbc` beside
+  its `EXACT_DEV_PLAN` URL, long-polled (`android/dev-bytecode-test.mjs` on the emulator: the reload; a development
+  APK with a production bundle logs its refusal and asks nothing; a production APK asks nothing; runtime
+  `0.1.0-dev.7`). Next: a development APK that describes the whole SDK, so reloaded code reaches any class
+  (android.jar's metadata is 2.4 MB, 0.8 MB deflated, against nsdroid's 0.72 MB; libraries also need keep rules, since R8 shrinks the development APK); `nsx_eval` (an
+  agent's `runOnDevice`) off Apple; Exact's Windows host reads a development plan file once, at launch, and polls
+  only a URL, so the Contract and `app.ts` half reloads there over its dev loop's URL alone.
 - **Lower deployment targets:** the bundled libffi is built for iOS 26.4 and macOS 26.0; build it for the oldest
   targets Exact supports.
 - **Where the memory goes:** rebuild `apps/ab-swift-1` and `apps/ab-ns-1` for the simulator, launch each, and diff
