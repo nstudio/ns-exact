@@ -74,7 +74,13 @@ const nsxShipped = ['scripts/nsx.mjs', 'bridge/runtime.ts', ...(darwin
 const nsxSources = [...nsxShipped, 'scripts/kit.mjs'];
 const exactCommit = run('git', ['-C', exact, 'rev-parse', 'HEAD']);
 const nsxDigest = sha256(nsxSources.map((f) => `${f}\n${sha256(readFileSync(resolve(root, f)))}\n`).join(''));
-const id = sha256(JSON.stringify({ host: hostName, exact: exactCommit, hermes: hermesPin, bun: Bun.version, nsx: nsxDigest })).slice(0, 12);
+// Windows' binaries link the Visual C++ runtime, which ships app-locally beside each of them (a developer shell's
+// VCToolsRedistDir names the Build Tools' redistributable folder).
+const crt = windows ? resolve(process.env.VCToolsRedistDir ?? '', 'x64', 'Microsoft.VC143.CRT') : null;
+if (windows && !(process.env.VCToolsRedistDir && existsSync(crt))) throw new Error('no Visual C++ redistributable: run from a Visual Studio developer shell (VCToolsRedistDir)');
+const crtFiles = windows ? readdirSync(crt).filter((f) => f.toLowerCase().endsWith('.dll')).sort() : [];
+const crtDigest = windows ? sha256(crtFiles.map((f) => `${f}\n${sha256(readFileSync(resolve(crt, f)))}\n`).join('')) : undefined;
+const id = sha256(JSON.stringify({ host: hostName, exact: exactCommit, hermes: hermesPin, bun: Bun.version, nsx: nsxDigest, crt: crtDigest })).slice(0, 12);
 const fixed = host.fixed(id);
 const marker = '.ns-edge-exact-kit-staging';
 console.log(`kit ${id} for ${hostName}: Exact ${exactCommit.slice(0, 7)}, ${hermesTag}, Bun ${Bun.version}`);
@@ -155,6 +161,11 @@ const helper = `exact/target/exact-filesystem-tool/exact-filesystem-${sha256(hel
 mkdirSync(dirname(K(helper)), { recursive: true });
 writeFileSync(K(helper), helperBytes, { mode: 0o755 });
 
+// hermesc runs from bin\ and from hermes\bin\, as the bake may name either.
+for (const dir of windows ? [K('bin'), dirname(K(helper)), dirname(K('hermes', hermescFile))] : []) {
+  for (const f of crtFiles) copyFileSync(resolve(crt, f), resolve(dir, f));
+}
+
 for (const f of [...nsxShipped, 'LICENSE']) take(resolve(root, f), K('nsx', f));
 // nsx.mjs's Apple js and nsx-android.mjs read Exact's js/bake/src/typescript.mjs under vendor/exact; the desktop js
 // reads nothing of Exact.
@@ -177,6 +188,12 @@ const licenseCopies = [
   [resolve(fixed, 'exact/node_modules/@rolldown/pluginutils/LICENSE'), 'Rolldown-pluginutils-LICENSE'], [resolve(fixed, 'exact/node_modules/@oxc-project/types/LICENSE'), 'oxc-types-LICENSE'],
 ];
 for (const [from, name] of licenseCopies) copyFileSync(from, resolve(licenses, name));
+if (windows) {
+  writeFileSync(
+    resolve(licenses, 'Microsoft-Visual-C++-runtime.txt'),
+    `${crtFiles.join(', ')} beside the kit's executables are Microsoft's Visual C++ 2015-2022 redistributable files (Microsoft.VC143.CRT), shipped app-locally under the Visual Studio licence's distributable code terms.\n`,
+  );
+}
 const metadata = JSON.parse(run('cargo', ['metadata', '--format-version', '1', '--locked', '--filter-platform', host.triple], { cwd: resolve(fixed, 'exact'), env: buildEnv }));
 const packages = new Map(metadata.packages.map((p) => [p.id, p]));
 const nodes = new Map(metadata.resolve.nodes.map((n) => [n.id, n]));
