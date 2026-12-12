@@ -97,8 +97,8 @@ const take = (from, to, filter) => {
 const runtimeFiles = [
   'package.json', 'LICENSE', 'NOTICE', 'scripts/filesystem.mjs',
   'node_modules/.bin/tsc', 'node_modules/.bin/rolldown',
-  // typescript is only the native compiler's launcher here; its dist/ is an API nothing loads.
-  ...['bin', 'lib', 'package.json', 'LICENSE', 'NOTICE.txt'].map((f) => `node_modules/typescript/${f}`),
+  // The native compiler's launcher loads typescript's own API (dist/, vendor/), so the package goes whole.
+  'node_modules/typescript',
   'node_modules/@typescript/typescript-darwin-arm64',
   'node_modules/rolldown', 'node_modules/@rolldown/binding-darwin-arm64', 'node_modules/@rolldown/pluginutils', 'node_modules/@oxc-project/types',
 ];
