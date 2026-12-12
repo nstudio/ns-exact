@@ -4,14 +4,16 @@ Exact writes the web and ships the platform: an app is Contract and TypeScript, 
 controls. Its ~60 packages cover the common platform APIs (camera, maps, health, payments, speech). What they do
 not cover is the long tail, and today the long tail is a native module in Swift, Kotlin or Rust. This work makes
 that module TypeScript on iOS and macOS: NativeScript calls every Objective-C API directly, typed against the SDK,
-on the Hermes Exact already links. Everything below was measured on an iPhone 16 Pro, an iPhone 17 Pro simulator
-and an M-series Mac, on 2026-11-09, with Exact at `94b8671`.
+on the Hermes build Exact pins. Everything below was measured on an iPhone 16 Pro, an iPhone 17 Pro simulator
+and an M-series Mac, on 2026-11-09, with Exact at `94b8671`. Since then the pin moved to `9f23fa53`, where a
+production executable exports no Hermes, so the module links its own copy of the pinned build (about 1.5 MB in a
+release, `docs/shared-hermes.md`), and the module runs on Android, Linux and Windows too (README).
 
 ## The dynamics
 
 - **Where it runs.** The module is a TypeScript file in `modules/apple`, built by `scripts/nsx.mjs` into the
-  `NSExact.xcframework` Exact already links for Swift modules. It runs on its own Hermes runtime, made by the Hermes
-  in Exact's executable (no second copy), on the main thread, with each entry stopped after 100 ms.
+  `NSExact.xcframework` Exact already links for Swift modules. It runs on its own Hermes runtime (made, when measured, by the
+  Hermes in Exact's executable; now by its own copy, above), on the main thread, with each entry stopped after 100 ms.
 - **What it answers.** The same seam a Swift module has: `native.call` and `native.later` from `app.ts`, native
   views by tag, access hatches on Exact's own views, the session's clock and diagnostics. `app.ts` cannot tell the
   difference.
@@ -119,10 +121,10 @@ metadata the bundle names.
 - **Swift-only APIs are out of reach.** NativeScript calls Objective-C: SwiftUI, StoreKit 2, FoundationModels,
   WeatherKit's Swift API, App Intents and WidgetKit's Swift surface are not callable. For those a Swift module
   remains the answer, and the two sit side by side.
-- **Android, Windows and Linux are not done.** Android waits on two changes in Exact (handing modules its Hermes,
-  packing a module's native library into the APK), then NativeScript's JNI backend built for Exact. Windows and
-  Linux bind through Node-API, which Exact's Hermes does not include; `hermes-napi/` adds it to the module's copy
-  (`docs/shared-hermes.md`), and no runtime runs on it yet.
+- **Android, Windows and Linux are newer.** Android runs NativeScript's JNI backend from an AAR with its own Hermes
+  (`docs/android.md`); Linux and Windows run NativeScript's runtimes over `hermes-napi/` (`docs/desktop.md`). None
+  is measured against Kotlin or Rust as Apple is against Swift here, and Windows is development only until Exact
+  links a package's library there.
 - **The main thread and its budget.** Every entry runs on the main thread and is stopped after 100 ms; a native
   call that blocks cannot be stopped, only reported. Long work belongs in a Promise a completion handler settles.
 - **An error in a native callback aborts the app.** One thrown in a target-action or a completion handler, outside
@@ -140,7 +142,7 @@ metadata the bundle names.
 1. **A stronger A/B, on tuning rather than creation.** Five runs per condition of a task with no new view tag (tune
    Atlas's haptic signature to a description, fix a wrong sentiment threshold), with equal-length recipes. That is
    where the loop repeats, and where tokens and minutes should diverge most. About 1 to 1.5M tokens of agent work.
-2. **Android**, after Exact's two changes.
+2. **Android, Linux and Windows**, measured against a Kotlin or Rust module as Apple is above.
 3. **Memory**: diff the categories of a Swift and a TypeScript app's footprint, and trim the bridge (2.95 MB of
    code at `-Os`).
 4. **Swift-only APIs**: a small, generated Swift shim per API that exposes it to Objective-C, so the TypeScript
