@@ -2,30 +2,13 @@
 // library behind the generated shim. Each op answers what thread it ran on, so the drive can tell the source
 // thread, the host's later thread and the library's JS thread apart. __nsxThread and __nsxWorker come from
 // desktop/probe.cc, through Node-API. `linux` and `glib` call libc, GLib and GIO through NativeScript's Linux
-// runtime (desktop/linux/), which a library built for Linux carries.
+// runtime (desktop/linux/), which a library built for Linux carries, declared by the typings generated with it.
 import { bundleStamp, defineModule } from 'nativescript-exact';
+import { timers } from './timers';
 
 declare const __nsxThread: () => number;
 declare const __nsxWorker: (ms: number, done: (thread: number) => void) => void;
 declare const __nsxLinux: { installMs: number; metadataBytes: number; globalsMs: number; globalsAsked: number; globalsDefined: number } | undefined;
-
-// The C declarations these ops read, as NativeScript's Linux runtime gives them.
-declare const interop: any;
-declare class utsname { sysname: number[]; release: number[]; machine: number[]; }
-declare function getpid(): number;
-declare function uname(name: utsname): number;
-declare function g_get_user_name(): string;
-declare function g_get_home_dir(): string;
-declare function g_get_tmp_dir(): string;
-declare function g_file_set_contents(path: string, text: string, length: number, error: null): number;
-declare function g_file_new_for_path(path: string): any;
-declare function g_file_load_contents(file: any, cancellable: null, contents: any, length: any, etag: null, error: null): number;
-declare function g_file_load_contents_async(file: any, cancellable: null, done: (source: any, result: any) => void, data: null): void;
-declare function g_file_load_contents_finish(file: any, result: any, contents: any, length: any, etag: null, error: null): number;
-declare function g_thread_new(name: string, fn: () => null, data: null): any;
-declare function g_thread_unref(thread: any): void;
-declare function g_free(memory: any): void;
-declare function unlink(path: string): number;
 
 const text = (chars: number[]) => String.fromCharCode(...chars.slice(0, chars.indexOf(0) < 0 ? chars.length : chars.indexOf(0)));
 // A GIO read's bytes as a string, freed after.
@@ -77,15 +60,6 @@ defineModule((session) => ({
           firstCallMs: first,
           secondCallMs: second,
           runtime: typeof __nsxLinux === 'undefined' ? null : __nsxLinux,
-          // What the runtime's own global lookup needs, and this Hermes refuses; a pass-through Proxy changes nothing.
-          globalProxy: (() => {
-            try {
-              Object.setPrototypeOf(globalThis, new Proxy(Object.getPrototypeOf(globalThis), {}));
-              return 'allowed';
-            } catch (e: any) {
-              return `refused: ${e.message}`;
-            }
-          })(),
         };
       }
       case 'spin': {
@@ -108,6 +82,8 @@ defineModule((session) => ({
         // Announced after the reply, from a worker's completion: nothing polls for it.
         work(Number(request.ms) || 30).then(() => { count++; session.changed('ns'); });
         return { scheduled: 'bump', count };
+      case 'timers':
+        return timers();
       case 'tick':
         session.after(Number(request.ms) || 20, () => { count++; session.changed('ns'); });
         return { scheduled: 'tick', count };

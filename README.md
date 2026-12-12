@@ -81,12 +81,18 @@ SHA-256. An app has one, so `nsx.mjs build <app> --target linux` (`scripts/nsx-d
 that carries all of NativeScript: the app's `modules/linux/native.ts` and every NativeScript package's
 `linux/native.ts` in one bytecode, a shim that routes `native.call` and `native.later` to them (a package by
 `"nsx:package": <name>`), and the library (`desktop/nsx_desktop.h`), whose VM runs on a thread of its own with a
-Node-API env over it, where a NativeScript runtime attaches (`nsx_napi_attach`).
+Node-API env over it, where a NativeScript runtime attaches (`nsx_napi_attach`). That thread's loop also gives a
+module `setTimeout`, `setInterval` and their clears, with the ordering, nesting clamp and interval anchoring of
+NativeScript's Android runtime timers: each callback a turn of its own under the 100 ms budget, microtasks drained
+after it (`desktop/globals.d.ts` declares them). Apple and Android modules have none, and take time from
+`session.after`.
 
 On Linux that runtime is triniwiz/linux-runtime's C interop (`desktop/linux/`), built with no engine of its own
 against the library's Node-API, with metadata for libc and GLib (GLib, GObject, GIO: 11,882 declarations, 0.78 MB)
 built into `libnsx.so`, so only a new native build replaces it, as with the module's bytecode; Exact's over-the-air
-updates carry Contract, assets and `app.ts`. `scripts/build-linux-runtime.mjs` builds it on Linux, with the runtime's
+updates carry Contract, assets and `app.ts`. A release build keeps only the metadata the bundle names, as on Apple
+(3.6 KB for the seam test's module), and `nsx.mjs check --target linux` type-checks a module against the typings
+generated with it. `scripts/build-linux-runtime.mjs` builds it on Linux, with the runtime's
 own metadata generator against the distribution's LLVM 17. Two patches to the runtime (`patches/linux-runtime-*`,
 applied by `scripts/setup.sh` to the pinned clone): this Hermes refuses the Proxy the runtime puts in the global
 object's prototype chain (the global's prototype is immutable), so a C name becomes a global through an accessor,
@@ -102,13 +108,14 @@ compile for `EXACT_UPDATE_TRUST=production`. A release waits for Exact to link a
 
 On Windows that runtime is NativeScript/windows's own (`desktop/windows`): its Node-API engine, the code behind
 `@nativescript/windows-napi`, built as a static library that `nsx.dll` links (`scripts/build-ns-windows.mjs`, from a
-pinned clone with one patch, `patches/ns-windows-*`) and attached to the library's env, not to Microsoft's
+pinned clone with three patches, `patches/ns-windows-*`) and attached to the library's env, not to Microsoft's
 `hermes.dll`. A module gets the globals NativeScript's Windows hosts give an app: `Windows`, the whole Windows Runtime
 from the system's own metadata (nothing generated or shipped), and `NSWinRT`, with `toPromise` and `win32`, which
 calls any DLL export typed at the call. The runtime makes the JS thread a single-threaded COM apartment with a
 DispatcherQueue, so on Windows the library's loop dispatches that thread's window messages, each batch a turn; that
-is how WinRT's completions and delegates invoked on other threads reach JavaScript. It adds 1.3 MB to `nsx.dll`
-(3.6 to 4.9 MB; 1.6 to 2.2 MB zipped).
+is how WinRT's completions and delegates invoked on other threads reach JavaScript. The runtime's own JavaScript is
+compiled to bytecode at build time with the pinned `hermesc`, so attaching costs about 2 ms, and its crash filter
+hands every exception to the one a host installed before it. It adds 1.6 MB to `nsx.dll` (3.6 to 5.2 MB).
 
 On Android, Windows and Linux, Exact paints its own pixels, so a module there reaches the platform's APIs (calls,
 laters, data, devices) rather than placing the platform's views in Exact's layout, as `modules/apple` views do. Exact

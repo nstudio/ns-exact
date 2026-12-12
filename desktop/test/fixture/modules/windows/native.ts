@@ -1,12 +1,13 @@
 // The seam test's app module on Windows: the seam's ops, as modules/linux/native.ts answers them, and `windows` and
 // `winrt`, which call Win32 and the Windows Runtime through NativeScript's Windows runtime (desktop/windows), attached
-// to the library's Node-API env. __nsxThread and __nsxWorker come from desktop/probe.cc.
+// to the library's Node-API env, declared by the typings its build generates. __nsxThread, __nsxWorker and
+// __nsxCrashFilter come from desktop/probe.cc.
 import { bundleStamp, defineModule } from 'nativescript-exact';
+import { timers } from '../linux/timers';
 
 declare const __nsxThread: () => number;
 declare const __nsxWorker: (ms: number, done: (thread: number) => void) => void;
-declare const Windows: any;
-declare const NSWinRT: any;
+declare const __nsxCrashFilter: () => { replaced: boolean; forwarded: number; verdict: number };
 declare const __nsxWindows: Record<string, number> | undefined;
 
 const work = (ms: number) => new Promise<number>((resolve) => __nsxWorker(ms, resolve));
@@ -70,7 +71,9 @@ defineModule((session) => ({
         return {
           globals,
           evalRefused,
-          attach: typeof __nsxWindows === 'undefined' ? null : __nsxWindows,
+          attach: typeof __nsxWindows === 'undefined' ? null : { ...__nsxWindows, fromSource: __nsxWindows.fromSource },
+          // The runtime's unhandled-exception filter replaced the probe's, which still decides.
+          crashFilter: __nsxCrashFilter(),
           jsThread: __nsxThread(),
           win32: {
             thread: k32.GetCurrentThreadId(),
@@ -103,6 +106,8 @@ defineModule((session) => ({
         // Announced after the reply, from a worker's completion: nothing polls for it.
         work(Number(request.ms) || 30).then(() => { count++; session.changed('ns'); });
         return { scheduled: 'bump', count };
+      case 'timers':
+        return timers();
       case 'tick':
         session.after(Number(request.ms) || 20, () => { count++; session.changed('ns'); });
         return { scheduled: 'tick', count };

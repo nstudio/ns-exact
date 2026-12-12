@@ -22,6 +22,8 @@ component Fixture
         text "Bump from a worker"
       button press=ask("tick", "20") testId="tick"
         text "Bump from a timer"
+      button press=ask("timers", "0") testId="timers"
+        text "Run timers"
       button press=ask("package", "0") testId="package"
         text "Ask the package"
       button press=ask("linux", "0") testId="linux"
