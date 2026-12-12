@@ -353,6 +353,33 @@ fn attach(shared: &Arc<Shared>, module: &str) -> Result<u64, String> {
     Ok(client)
 }
 
+// __COMPANION__
+
+/// nsx_eval for a companion: Hermes bytecode run in the module's VM, answered once it settles or `timeout` passes, as
+/// `{"value":…}` or `{"error":"…"}`. Blocks the calling thread, never Exact's.
+#[allow(dead_code)]
+pub(crate) fn eval_bytecode(code: &[u8], timeout: std::time::Duration) -> Json {
+    let parse = |text: *mut c_char| {
+        if text.is_null() {
+            return json!({ "error": "NativeScript hasn't started in this app yet" });
+        }
+        take(text).parse::<Json>().unwrap_or_else(|e| json!({ "error": e.to_string() }))
+    };
+    let first = parse(unsafe { nsx_eval(code.as_ptr(), code.len()) });
+    let Some(pending) = first.get("pending").and_then(|p| p.as_u64()) else { return first };
+    let deadline = Instant::now() + timeout;
+    loop {
+        let answer = unsafe { nsx_eval_poll(pending) };
+        if !answer.is_null() {
+            return parse(answer);
+        }
+        if Instant::now() > deadline {
+            return json!({ "error": format!("no answer within {} s", timeout.as_secs()) });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// The seam test's way to nsx_eval, as a companion would call it: bytecode from NSX_PROBE_EVAL_DIR/<name>.hbc, its
 /// first answer, then the settled one.
 fn probe_eval(name: &str) -> Result<Json, String> {
@@ -381,6 +408,10 @@ pub struct NsExact {
 
 impl NsExact {
     pub fn new(app: &str) -> Self {
+        static COMPANION: Once = Once::new();
+        if DEVELOPMENT && !PRODUCTION {
+            COMPANION.call_once(start_companion);
+        }
         Self {
             app: app.to_owned(),
             shared: Arc::new(Shared {

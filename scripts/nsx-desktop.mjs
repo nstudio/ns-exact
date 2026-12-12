@@ -4,7 +4,7 @@
 // `native`, a Rust NativeModule beside a prebuilt library. So one generated package carries all of NativeScript:
 //
 //   bun scripts/nsx-desktop.mjs check <app dir> [--target linux|windows] [--json]   type-check the modules; build runs it first
-//   bun scripts/nsx-desktop.mjs build <app dir> [--target linux|windows] [--triple <rust triple>] [--no-check] [--release] [--probe] [--no-install] [--no-build]
+//   bun scripts/nsx-desktop.mjs build <app dir> [--target linux|windows] [--triple <rust triple>] [--no-check] [--release] [--probe] [--companion <file.rs>] [--no-install] [--no-build]
 //   bun scripts/nsx-desktop.mjs js <app dir> --out <file> [--target linux|windows] [--triple <rust triple>] [--no-check] [--eval <file.js>]
 //
 // writes <app>/.nsx/<target>/package, @ns-exact/native-module:
@@ -53,6 +53,10 @@
 // desktop/globals.d.ts, where the library is built (on the Mac, whose library carries no runtime, build skips it).
 //
 // --probe: the seam test's build (desktop/test/run.mjs): desktop/probe.cc in the library and `shim` in each answer.
+//
+// --companion <file.rs>: a development build's companion, a Rust module of the shim (native/companion.rs) that names
+// the standard library and exact_js only. Its `pub fn start()` runs once per process, when Exact first makes the
+// module, and it may call the shim's `eval_bytecode`, nsx_eval for an embedder's tooling. Not with --release.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -64,7 +68,7 @@ import { inputsDigest as nsWindowsInputs } from './build-ns-windows.mjs';
 const root = resolve(import.meta.dir, '..');
 const [verb, appArg, ...rest] = process.argv.slice(2);
 if (!['build', 'check', 'js'].includes(verb) || !appArg) {
-  console.error('usage: nsx-desktop.mjs check|build|js <app dir> [--target linux|windows] [--triple <rust triple>] [--json] [--no-check] [--release] [--probe] [--no-install] [--no-build] [--out <file>] [--eval <file.js>]');
+  console.error('usage: nsx-desktop.mjs check|build|js <app dir> [--target linux|windows] [--triple <rust triple>] [--json] [--no-check] [--release] [--probe] [--companion <file.rs>] [--no-install] [--no-build] [--out <file>] [--eval <file.js>]');
   process.exit(2);
 }
 const option = (name) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
@@ -95,6 +99,9 @@ if (triple !== hostTriple) throw new Error(`the library for ${triple} is built o
 if (windows !== triple.endsWith('-windows-msvc')) throw new Error(`--target ${target} builds on ${windows ? 'Windows' : 'a Mac or Linux'}; this is ${triple}`);
 const mac = triple.endsWith('-apple-darwin');
 const probe = rest.includes('--probe');
+const companion = option('--companion') && resolve(option('--companion'));
+if (companion && (verb !== 'build' || !dev)) throw new Error('--companion is for a development build');
+if (companion && !existsSync(companion)) throw new Error(`no companion at ${companion}`);
 
 const readJson = (path) => JSON.parse(readFileSync(path, 'utf8'));
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -474,7 +481,9 @@ rmSync(pkg, { recursive: true, force: true });
 mkdirSync(resolve(pkg, 'native'), { recursive: true });
 cpSync(hbc, resolve(pkg, 'native/native.hbc'));
 writeFileSync(resolve(pkg, 'native/lib.rs'), readFileSync(resolve(root, 'desktop/shim/lib.rs'), 'utf8').replace('__PROBE__', String(probe)).replace('__DEVELOPMENT__', String(dev))
-  .replace('__NSX_DLL__', JSON.stringify(windows ? library.file : '')));
+  .replace('__NSX_DLL__', JSON.stringify(windows ? library.file : ''))
+  .replace('// __COMPANION__', companion ? '#[path = "companion.rs"]\nmod companion;\nfn start_companion() {\n    companion::start();\n}' : 'fn start_companion() {}'));
+if (companion) cpSync(companion, resolve(pkg, 'native/companion.rs'));
 writeFileSync(resolve(pkg, 'package.json'), JSON.stringify({
   name: SHIM,
   version: '0.0.0',
@@ -517,6 +526,6 @@ const exported = windows
   ? run('dumpbin', ['/nologo', '/exports', library.binary]).split('\n').map((l) => l.trim().split(/\s+/).at(-1)).filter((n) => /^(nsx|napi|node_api)_/.test(n))
   : run('nm', ['-g', '--defined-only', ...(mac ? [] : ['-D']), library.binary]).split('\n').filter((l) => / T _?(nsx|napi|node_api)_/.test(l)).map((l) => l.split(' ').at(-1).replace(/^_/, ''));
 console.log(`${modules.map((m) => m.name).join(', ')} -> ${relative(process.cwd(), pkg)} for ${triple} in ${Math.round(performance.now() - started)} ms`,
-  { bytecode: statSync(hbc).size, library: statSync(library.binary).size, shipped: bytes.length, exported: exported.length, nsx: exported.filter((n) => n.startsWith('nsx_')).length, probe,
+  { bytecode: statSync(hbc).size, library: statSync(library.binary).size, shipped: bytes.length, exported: exported.length, nsx: exported.filter((n) => n.startsWith('nsx_')).length, probe, companion: Boolean(companion),
     ...(linuxRuntime ? { linux: { metadata: statSync(metadata.file).size, ...(metadata.filtered ? { filtered: metadata.filtered } : {}), names: linuxRuntime.names } } : {}),
     ...(checkMs === undefined ? {} : { checkMs }), timings, ...(executable ? { executable } : {}) });
