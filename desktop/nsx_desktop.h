@@ -8,6 +8,8 @@
 // - The module's bytecode comes with the attach that starts the VM.
 // - A painted host places no platform views, so there are no view or element entry points.
 // - Every host callback may be null; the library falls back to its own clock and timers.
+// - JavaScript has setTimeout, setInterval, clearTimeout and clearInterval, run by the JS thread's loop, or by a
+//   client's `after` for the timers that client owns: those made in its turns, or while it is the only client.
 // - The VM carries a Node-API env (nsx_napi_attach), through which NativeScript's Node-API runtimes bind.
 // - On Windows the JS thread also dispatches its window messages, each batch a turn, so a runtime may make it a UI
 //   thread: a single-threaded COM apartment with a DispatcherQueue, as NativeScript's Windows runtime does.
