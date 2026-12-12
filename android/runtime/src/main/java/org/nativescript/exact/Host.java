@@ -3,8 +3,9 @@ package org.nativescript.exact;
 import android.content.Context;
 import android.os.Looper;
 
-import java.util.HashMap;
+import java.util.ArrayList;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.function.Supplier;
 
 /**
@@ -43,8 +44,10 @@ public final class Host {
 
     private final NativeScript ns;
     private final Context application;
-    private final Map<Integer, Client> clients = new HashMap<>();
+    // In attach order: the first is the one development bytecode's notices go to.
+    private final Map<Integer, Client> clients = new TreeMap<>();
     private int nextClient = 1;
+    private boolean followed;
     private Object held;
     private Context viewContext;
 
@@ -77,6 +80,10 @@ public final class Host {
         } catch (RuntimeException e) {
             instance.clients.remove(id);
             throw e;
+        }
+        if (!instance.followed) {
+            instance.followed = true;
+            DevBytecode.start(instance, context.getApplicationContext(), bundle);
         }
         return id;
     }
@@ -120,6 +127,25 @@ public final class Host {
         } finally {
             clients.remove(client);
         }
+    }
+
+    /**
+     * Runs development bytecode in the VM the bundle runs in, then tells each client, so answers that watch
+     * {@code nsx:reload} ask again. A JS exception arrives as {@link NativeScriptError}, before any client hears.
+     */
+    void reload(byte[] bytecode) {
+        ns.evaluateBytecode(bytecode, "native.hbc");
+        for (Client c : new ArrayList<>(clients.values())) {
+            c.log("reloaded native.ts");
+            c.changed("nsx:reload");
+        }
+    }
+
+    /** A line in the first attached client's log. */
+    void logFirst(String line) {
+        Client first = clients.isEmpty() ? null : clients.values().iterator().next();
+        if (first != null) first.log(line);
+        else android.util.Log.i("NSExact", line);
     }
 
     /** A JS string literal for {@code text}. */

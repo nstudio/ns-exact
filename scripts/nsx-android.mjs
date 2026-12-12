@@ -3,17 +3,25 @@
 // of each NativeScript package it uses into the one bundle the app's APK carries, for the runtime AAR
 // (org.nativescript.exact:runtime) the packages pull in.
 //   bun scripts/nsx-android.mjs check <app dir> [--json]   type-check them against the Android SDK typings
-//   bun scripts/nsx-android.mjs build <app dir> [--no-check] [--exact [<bun exact.mjs android arguments>]]
+//   bun scripts/nsx-android.mjs build <app dir> [--no-check] [--release] [--exact [<bun exact.mjs android arguments>]]
 //                                     the bundle, as Hermes bytecode in the app's modules/android/NSExactBytecode.kt;
 //                                     the app module's adapter, modules/android/NSExactModule.kt; and what JS can
 //                                     name (below). With --exact, then Exact's Android build of the app, with the
 //                                     runtime's repository served (scripts/maven-dev.mjs) and, when gradle.lockfile
 //                                     lacks a library the app or its packages name, --write-locks run first.
+//   bun scripts/nsx-android.mjs js <app dir> --out <file> [--no-check]
+//                                     only the bundle's bytecode, written whole or not at all: what a development
+//                                     server serves at nsx/native.hbc beside Exact's development plan
 //   bun scripts/nsx-android.mjs package <package dir>
 //                                     write the package's Kotlin adapter, android/NSExactExtension.kt
 //
 // The bundle is Kotlin, not an APK asset: an app's assets/ ship on every platform and a signed update may replace
 // them, and this is code, which only a new APK may change.
+//
+// NSExactBytecode.development() says whether the runtime may replace the bundle with nsx/native.hbc from the server
+// of the development plan a development APK follows (org.nativescript.exact.DevBytecode). It is false under production
+// trust: --release, EXACT_UPDATE_TRUST=production, or Exact's --bundle, which builds production. The metadata stays
+// the build's, so reloaded code that names a class the built bundle did not finds it undefined.
 //
 // What JS can name is described per app, from the classes its bundle reaches on the app's release classpath (the SDK,
 // its gradle.lockfile's libraries, Exact's own host classes), by the runtime's metadata generator. Two more generated
@@ -25,19 +33,23 @@
 // Exact builds into CARGO_TARGET_DIR, vendor/exact/target unless it is set.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { deflateSync } from 'node:zlib';
 import { basename, dirname, relative, resolve } from 'node:path';
 
 const root = resolve(import.meta.dir, '..');
 const [verb, dirArg, ...args] = process.argv.slice(2);
-if (!['check', 'build', 'package'].includes(verb) || !dirArg) {
-  console.error('usage: nsx-android.mjs check|build <app dir> [--json] [--no-check] [--exact [exact.mjs android args]] | package <package dir>');
+if (!['check', 'build', 'js', 'package'].includes(verb) || !dirArg) {
+  console.error('usage: nsx-android.mjs check|build <app dir> [--json] [--no-check] [--release] [--exact [exact.mjs android args]] | js <app dir> --out <file> [--no-check] | package <package dir>');
   process.exit(2);
 }
-const exactAt = args.indexOf('--exact');
+const exactAt = verb === 'build' ? args.indexOf('--exact') : -1;
 const rest = exactAt < 0 ? args : args.slice(0, exactAt), exactArgs = exactAt < 0 ? null : args.slice(exactAt + 1);
+const outFile = rest.includes('--out') ? rest[rest.indexOf('--out') + 1] : null;
+if (verb === 'js' && !outFile) throw new Error('js writes the bytecode to the file --out names');
+const development = process.env.EXACT_UPDATE_TRUST !== 'production' && !rest.includes('--release')
+  && !exactArgs?.some((a) => a === '--release' || a === '--bundle');
 process.env.CARGO_TARGET_DIR ||= resolve(root, 'vendor/exact/target');
 
 // The runtime AAR's consumer rules keep a class for each NSExactNames field whose name is the class's with '.' as this:
@@ -153,11 +165,8 @@ if (verb === 'check' || !rest.includes('--no-check')) {
   if (verb === 'check') process.exit(0);
 }
 
-const manifest = readJson(resolve(app, 'app.json'));
-
-// The bundle and the app module's adapter, which need nothing from the app's Gradle locks.
-async function sources() {
-  const started = performance.now();
+// The bundle, as JS and as Hermes bytecode in .nsx/android.
+async function bundle() {
   const entry = resolve(gen, 'entry.ts');
   writeFileSync(entry, [
     "import { __register } from 'nativescript-exact';",
@@ -176,7 +185,25 @@ async function sources() {
   const js = resolve(gen, 'native.bundle.js'), hbc = resolve(gen, 'native.hbc');
   writeFileSync(js, await built.outputs[0].text());
   run(hermesc(), ['-O', '-emit-async-break-check', '-Xes6-block-scoping', '-emit-binary', '-out', hbc, js, '-w']);
+  return { js, hbc };
+}
 
+if (verb === 'js') {
+  const started = performance.now(), { hbc } = await bundle(), out = resolve(outFile);
+  const staging = resolve(dirname(out), `.${basename(out)}.${process.pid}.tmp`);
+  mkdirSync(dirname(out), { recursive: true });
+  writeFileSync(staging, readFileSync(hbc));
+  renameSync(staging, out);
+  console.log(`${modules.map((m) => m.name).join(', ')} -> ${relative(process.cwd(), out)} (${statSync(out).size} bytes of bytecode) in ${Math.round(performance.now() - started)} ms`);
+  process.exit(0);
+}
+
+const manifest = readJson(resolve(app, 'app.json'));
+
+// The bundle and the app module's adapter, which need nothing from the app's Gradle locks.
+async function sources() {
+  const started = performance.now();
+  const { js, hbc } = await bundle();
   // Base64 in string constants of at most 60,000 characters: a class file caps each constant at 65,535 bytes.
   const encoded = readFileSync(hbc).toString('base64');
   const chunks = encoded.match(/.{1,60000}/g) ?? [];
@@ -192,9 +219,12 @@ ${chunks.map((c) => `        "${c}",`).join('\n')}
 
     @JvmStatic
     fun bytes(): ByteArray = java.util.Base64.getDecoder().decode(parts.joinToString(""))
+
+    @JvmStatic
+    fun development(): Boolean = ${development}
 }
 `);
-  console.log(`${modules.map((m) => m.name).join(', ')} -> ${relative(process.cwd(), kotlin)} (${statSync(hbc).size} bytes of bytecode) in ${Math.round(performance.now() - started)} ms`);
+  console.log(`${modules.map((m) => m.name).join(', ')} -> ${relative(process.cwd(), kotlin)} (${statSync(hbc).size} bytes of ${development ? 'development' : 'production'} bytecode) in ${Math.round(performance.now() - started)} ms`);
 
   // The app module's adapter, with the Android tags of app.json "modules" (a tag, or { tag, hosts } naming android).
   const adapter = resolve(app, 'modules/android/NSExactModule.kt');
