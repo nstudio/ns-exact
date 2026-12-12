@@ -24,6 +24,10 @@ component Fixture
         text "Bump from a timer"
       button press=ask("package", "0") testId="package"
         text "Ask the package"
+      button press=ask("linux", "0") testId="linux"
+        text "Call libc and GLib"
+      button press=ask("glib", "0") testId="glib"
+        text "Read with GIO"
       text counter.text testId="counter"
       match last
         case some(answer)

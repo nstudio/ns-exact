@@ -379,6 +379,18 @@ void installHost() {
   rt.global().setProperty(rt, "__nsxHost", host);
 }
 
+// `exception` as a string, empty when it has none.
+std::string napiText(napi_env env, napi_value exception) {
+  napi_value text = nullptr;
+  size_t length = 0;
+  if (!exception || napi_coerce_to_string(env, exception, &text) != napi_ok ||
+      napi_get_value_string_utf8(env, text, nullptr, 0, &length) != napi_ok)
+    return "";
+  std::string value(length, '\0');
+  napi_get_value_string_utf8(env, text, value.data(), length + 1, &length);
+  return value;
+}
+
 // A JavaScript error inside a Node-API call stays pending on the env, not thrown: report and clear it, so it
 // never surfaces in the next, unrelated call.
 void reportNapiException() {
@@ -386,16 +398,8 @@ void reportNapiException() {
   if (!vm->env || napi_is_exception_pending(vm->env, &pending) != napi_ok || !pending) return;
   napi_value exception = nullptr;
   napi_get_and_clear_last_exception(vm->env, &exception);
-  std::string message = "Node-API: uncaught exception";
-  napi_value text = nullptr;
-  size_t length = 0;
-  if (exception && napi_coerce_to_string(vm->env, exception, &text) == napi_ok &&
-      napi_get_value_string_utf8(vm->env, text, nullptr, 0, &length) == napi_ok) {
-    std::string value(length, '\0');
-    napi_get_value_string_utf8(vm->env, text, value.data(), length + 1, &length);
-    message += ": " + explained(value);
-  }
-  report(message);
+  std::string value = napiText(vm->env, exception);
+  report("Node-API: uncaught exception" + (value.empty() ? "" : ": " + explained(value)));
 }
 
 // A turn on behalf of Node-API: its env's handle scope around it, and its pending exception reported after.
@@ -426,7 +430,11 @@ void napiPostWork(void *, void *data, void (*execute)(void *), void (*complete)(
 
 bool napiCancelWork(void *, void *) { return false; }
 
-void napiFatal(void *, napi_env, napi_value) { report("Node-API: napi_fatal_exception"); }
+// A runtime's uncaught error (a C callback's exception): reported, never fatal.
+void napiFatal(void *, napi_env env, napi_value exception) {
+  std::string value = napiText(env, exception);
+  report("Node-API: uncaught exception" + (value.empty() ? "" : ": " + explained(value)));
+}
 
 // A runtime's own setup is not a module's turn: it runs without the budget.
 void runNapiAttach(const NapiAttach &attach) {

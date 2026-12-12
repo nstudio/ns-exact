@@ -7,6 +7,8 @@ RUNTIMES_COMMIT=c68bbeff9e53d9768341b25352c842dc10e97a50
 # The binary metadata comes from this older generator: it keeps the categories of the classes a release
 # build retains (UIColor's system colours), which the newer one's whitelist drops.
 GENERATOR_V1_COMMIT=3549e1989e20d8b80c6308bc82856e15eb5b84d0
+# NativeScript's Linux runtime (triniwiz/linux-runtime), which desktop/linux/ links into libnsx.so.
+LINUX_RUNTIME_COMMIT=85cb6236b723c284c16cd56ad7c8ceee44b8a675
 TOOLS=$ROOT/.gen/metadata-tools
 
 if [ ! -d $ROOT/vendor/exact/.git ]; then
@@ -20,6 +22,21 @@ if [ "$(git -C $ROOT/vendor/exact rev-parse HEAD)" != $EXACT_COMMIT ]; then
   git -C $ROOT/vendor/exact fetch origin $EXACT_COMMIT
   git -C $ROOT/vendor/exact checkout --detach $EXACT_COMMIT
 fi
+# Its patches, each applied once (a reverse check that passes means it is already in the tree): metadata globals as
+# accessors where the engine refuses a Proxy in the global's prototype chain, as the Hermes Exact pins does, and an
+# entry point for a host that embeds the engine itself. scripts/build-linux-runtime.mjs builds it, on Linux.
+if [ ! -d $ROOT/vendor/linux-runtime/.git ]; then
+  git clone --filter=blob:none --no-checkout https://github.com/triniwiz/linux-runtime.git $ROOT/vendor/linux-runtime
+fi
+if [ "$(git -C $ROOT/vendor/linux-runtime rev-parse HEAD 2>/dev/null)" != $LINUX_RUNTIME_COMMIT ]; then
+  git -C $ROOT/vendor/linux-runtime fetch origin $LINUX_RUNTIME_COMMIT
+  git -C $ROOT/vendor/linux-runtime checkout --detach $LINUX_RUNTIME_COMMIT
+fi
+for patch in linux-runtime-lazy-globals linux-runtime-embed; do
+  git -C $ROOT/vendor/linux-runtime apply --reverse --check $ROOT/patches/$patch.patch 2>/dev/null ||
+    git -C $ROOT/vendor/linux-runtime apply $ROOT/patches/$patch.patch
+done
+
 # Exact's setup names everything a host lacks and exits non-zero for any of it, Chrome for its web tests included;
 # the Apple builds here need only Xcode and its Hermes bundles, which it reports above.
 (cd $ROOT/vendor/exact && bun scripts/exact.mjs setup) || echo "setup.sh: exact setup reported what this Mac lacks; continuing"
