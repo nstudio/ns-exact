@@ -4,12 +4,18 @@
 //
 //   bun android/dev-bytecode-test.mjs reload       a development APK (nsx-android.mjs build apps/nsdroid --exact): the
 //                                                  bundle is replaced in the running process, Exact's state kept, and
-//                                                  bytecode that throws is reported and the next save still taken
+//                                                  reloaded code reaches an SDK and an androidx class the built bundle
+//                                                  never named; bytecode that throws is reported and the next save
+//                                                  still taken; Host.eval answers values, errors and pending promises
 //   bun android/dev-bytecode-test.mjs refused      a development APK whose bundle was built for production
 //                                                  (nsx-android.mjs build apps/nsdroid --release --exact): it says so
 //                                                  and never asks
 //   bun android/dev-bytecode-test.mjs production   a production APK (EXACT_UPDATE_TRUST=production): the DevLoop alias is
 //                                                  disabled, and the module never asks
+//
+// Refused and production builds also refuse Host.eval. Evals run from android/eval-probe, an instrumentation APK that
+// calls Host.eval and evalPoll in the app's process on its main thread, as a development tool's companion does;
+// `am instrument` starts the app again for it.
 //
 // It serves nsx/native.hbc on this Mac's 127.0.0.1:<--port> (default 8791), reversed onto the device, as a long-polling
 // development server does, and edits apps/nsdroid/modules/android/native.ts only for the length of one build, putting
@@ -114,6 +120,42 @@ const shown = (pattern) => screen().find((n) => pattern.test(n.text));
 const logs = () => adb('logcat', '-d', '-s', 'NSExact:*');
 const pid = () => adb('shell', 'pidof', id).trim();
 
+// The Mac's hermesc from the release Exact pins, as scripts/nsx-android.mjs finds it.
+function hermesc() {
+  const support = readFileSync(resolve(root, 'vendor/exact/vendor/ibex/crates/hermes-lean-sys/build_support.rs'), 'utf8');
+  const tag = support.match(/RELEASE_TAG: &str = "([^"]+)"/)?.[1];
+  const triple = process.arch === 'arm64' ? 'aarch64-apple-darwin' : 'x86_64-apple-darwin';
+  const sha = [...support.matchAll(/target: "([^"]+)",\s*asset: "[^"]+",\s*sha256: "([0-9a-f]{64})"/g)].find((m) => m[1] === triple)?.[2];
+  const dir = resolve(process.env.CARGO_HOME || resolve(homedir(), '.cargo'), 'hermes-lean-sys', tag, sha);
+  return resolve(dir, JSON.parse(readFileSync(resolve(dir, 'hermes-input-receipt.json'), 'utf8')).compiler?.binary ?? 'bin/hermesc');
+}
+
+// The eval probe's answers to `snippets`, each compiled as a companion's sidecar compiles it, and to `raw`, each sent as
+// its UTF-8 bytes; starts the app again (am instrument does) and taps the button that starts NativeScript.
+async function evals(snippets, raw = {}) {
+  const gradle = spawnSync(resolve(root, 'android/gradlew'), ['-p', resolve(root, 'android'), ':eval-probe:assembleDebug', '--console=plain', '-q'],
+    { encoding: 'utf8', env: { ...process.env, JAVA_HOME: spawnSync('/usr/libexec/java_home', ['-v', '21'], { encoding: 'utf8' }).stdout.trim() } });
+  if (gradle.status !== 0) throw new Error(`eval-probe: ${gradle.stderr || gradle.stdout}`);
+  adb('install', '-r', resolve(root, 'android/eval-probe/build/outputs/apk/debug/eval-probe-debug.apk'));
+  const extras = [];
+  for (const [name, js] of Object.entries(snippets)) {
+    const source = resolve(work, `${name}.js`), out = resolve(work, `${name}.hbc`);
+    writeFileSync(source, js);
+    const r = spawnSync(hermesc(), ['-O', '-emit-async-break-check', '-Xes6-block-scoping', '-emit-binary', '-out', out, source, '-w'], { encoding: 'utf8' });
+    if (r.status !== 0) throw new Error(`hermesc ${name}: ${r.stderr}`);
+    extras.push('-e', `eval.${name}`, readFileSync(out).toString('base64'));
+  }
+  for (const [name, js] of Object.entries(raw)) extras.push('-e', `eval.${name}`, Buffer.from(js).toString('base64'));
+  const run = Bun.spawn([adbPath, 'shell', 'am', 'instrument', '-w', ...extras, 'org.nativescript.exact.evalprobe/.EvalProbe'], { stdout: 'pipe', stderr: 'pipe' });
+  const button = await until('the start button', () => shown(/^Start NativeScript$/), 30_000);
+  if (button) adb('shell', 'input', 'tap', String(button.x), String(button.y));
+  const output = await new Response(run.stdout).text();
+  await run.exited;
+  const answers = Object.fromEntries([...output.matchAll(/^INSTRUMENTATION_RESULT: ([^=]+)=(.*)$/gm)].map(([, k, v]) => [k, v.trim()]));
+  if (answers.failure) throw new Error(`eval probe: ${answers.failure}`);
+  return answers;
+}
+
 try {
   bytecode(served);
   console.log(`serving ${plan}nsx/native.hbc (${readFileSync(served).length} bytes)`);
@@ -140,10 +182,12 @@ try {
     await sleep(1500);
     check('the embedded bytes are not reloaded', !/reloaded native\.ts/.test(logs()) && asked >= 1, `${asked} requests`);
 
-    swap((text) => text.replace('compat: ContextCompat.class.getName(),', 'compat: `reloaded ${ContextCompat.class.getName()}`,'));
+    // Classes the built bundle never names: the development build's metadata and keep rules cover the classpath.
+    swap((text) => text.replace('compat: ContextCompat.class.getName(),',
+      "compat: `reloaded ${androidx.core.graphics.ColorUtils.class.getName()} ${android.util.Base64.encodeToString(new java.lang.String('hi').getBytes(), 2)}`,"));
     check('logs "reloaded native.ts"', !!(await until('reload', () => /\[app\] reloaded native\.ts/.test(logs()))));
-    const marked = await until('marked facts', () => shown(/^reloaded androidx\.core\.content\.ContextCompat$/));
-    check('the next answer is the new code\'s', !!marked, marked?.text);
+    const marked = await until('marked facts', () => shown(/^reloaded androidx\.core\.graphics\.ColorUtils aGk=$/));
+    check('the next answer is the new code\'s, reaching classes the built bundle never named', !!marked, marked?.text);
     check('the same process', pid() === first, `pid ${first}`);
     const kept = screen();
     check('Exact\'s state is kept', kept.some((n) => /^Level: 50$/.test(n.text)) && !kept.some((n) => /has not started/.test(n.text))
@@ -154,6 +198,25 @@ try {
     swap((text) => text.replace('compat: ContextCompat.class.getName(),', 'compat: `again ${ContextCompat.class.getName()}`,'));
     const again = await until('the next save', () => shown(/^again androidx\.core\.content\.ContextCompat$/));
     check('a later save still reloads', !!again && pid() === first, again?.text);
+
+    const answers = await evals({
+      value: '({ sdk: android.os.Build.VERSION.SDK_INT > 28, sum: [1, 2, 3].reduce((a, b) => a + b) })',
+      undefined: 'undefined',
+      error: "throw new TypeError('eval boom')",
+      settled: "Promise.resolve('now')",
+      rejected: "Promise.reject(new Error('nope'))",
+      pending: 'new Promise((resolve) => new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new java.lang.Runnable({ run: () => resolve({ late: 42 }) }), 300))',
+    }, { source: '1 + 1' });
+    check('eval answers a value', answers['eval.value'] === '{"value":{"sdk":true,"sum":6}}', answers['eval.value']);
+    check('eval answers undefined as null', answers['eval.undefined'] === '{"value":null}', answers['eval.undefined']);
+    check('eval answers an error with its stack', /^\{"error":"eval boom\\nTypeError: eval boom\\n +at /.test(answers['eval.error'] ?? ''), answers['eval.error']?.slice(0, 80));
+    check('eval answers a thenable settled within the turn at once', answers['eval.settled'] === '{"value":"now"}', answers['eval.settled']);
+    check('eval answers a rejection within the turn at once', /^\{"error":"Error: nope/.test(answers['eval.rejected'] ?? ''), answers['eval.rejected']?.slice(0, 40));
+    check('eval answers a pending thenable, then its value once',
+      /^\{"pending":\d+\}$/.test(answers['eval.pending.pending'] ?? '') && answers['eval.pending'] === '{"value":{"late":42}}'
+        && /^\{"error":"no such eval: \d+"\}$/.test(answers['eval.pending.again'] ?? ''),
+      `${answers['eval.pending.pending']} -> ${answers['eval.pending']} -> ${answers['eval.pending.again']}`);
+    check('eval refuses source', /^\{"error":"eval takes Hermes bytecode/.test(answers['eval.source'] ?? ''), answers['eval.source']);
   } else {
     await sleep(3000);
     const text = logs();
@@ -161,6 +224,9 @@ try {
     else check('says nothing of development bytecode', !/development bytecode/.test(text));
     check('never asks the server', asked === 0, `${asked} requests`);
     check('runs the embedded bytecode', /^androidx\.core\.content\.ContextCompat$/.test(compat?.text ?? ''));
+    const refused = (await evals({ value: '6 * 7' }))['eval.value'] ?? '';
+    check('eval is refused', mode === 'refused' ? /^\{"error":"eval is refused: the module's bundle was built for production"\}$/.test(refused)
+      : /^\{"error":"eval runs only in a development build that follows development bytecode/.test(refused), refused);
   }
 } finally {
   server.stop(true);

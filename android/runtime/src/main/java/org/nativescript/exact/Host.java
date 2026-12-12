@@ -48,6 +48,8 @@ public final class Host {
     private final Map<Integer, Client> clients = new TreeMap<>();
     private int nextClient = 1;
     private boolean followed;
+    // Why eval is refused; null while development bytecode is followed.
+    private String evalRefusal = "eval runs only once NativeScript has started";
     private Object held;
     private Context viewContext;
 
@@ -83,9 +85,38 @@ public final class Host {
         }
         if (!instance.followed) {
             instance.followed = true;
-            DevBytecode.start(instance, context.getApplicationContext(), bundle);
+            instance.evalRefusal = DevBytecode.start(instance, context.getApplicationContext(), bundle);
         }
         return id;
+    }
+
+    /**
+     * Runs Hermes bytecode (compile it with the pinned hermesc and -emit-async-break-check) in the module's VM as one
+     * turn, microtasks drained, for a development tool such as ns-edge's companion. Answers JSON:
+     * {@code {"value":…}}, the completion value as JSON.stringify gives it (undefined is null); {@code {"error":"…"}},
+     * the message and stack; or {@code {"pending":<n>}} for a thenable that has not settled within the turn, which
+     * {@link #evalPoll} then answers. Only while development bytecode is followed ({@link DevBytecode}: a development
+     * APK, a development bundle and a development plan); otherwise {@code {"error":…}}. Main thread only.
+     */
+    public static synchronized String eval(byte[] bytecode) {
+        if (Looper.myLooper() != Looper.getMainLooper()) throw new IllegalStateException("eval runs on the main thread");
+        if (instance == null) return error("NativeScript is not running: no module has attached yet");
+        if (instance.evalRefusal != null) return error(instance.evalRefusal);
+        return instance.ns.eval(bytecode);
+    }
+
+    /**
+     * A pending eval's {@code {"value":…}} or {@code {"error":"…"}}, once; null while it is pending;
+     * {@code {"error":…}} for an id it does not know. At most the 64 latest pending evals are kept. Main thread only.
+     */
+    public static synchronized String evalPoll(long id) {
+        if (Looper.myLooper() != Looper.getMainLooper()) throw new IllegalStateException("evalPoll runs on the main thread");
+        if (instance == null) return error("no such eval: " + id);
+        return NativeScript.evalPoll(id);
+    }
+
+    private static String error(String message) {
+        return "{\"error\":" + quote(message) + "}";
     }
 
     public static Host get() {

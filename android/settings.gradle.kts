@@ -14,4 +14,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "ns-exact-android"
 
-include(":metadata-generator", ":runtime", ":runtime-test")
+include(":metadata-generator", ":runtime", ":runtime-test", ":eval-probe")

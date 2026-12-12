@@ -61,33 +61,38 @@ final class DevBytecode {
 
     /**
      * Starts following development bytecode when this build may, or logs why it may not when a development plan is
-     * selected. Called once, on the main thread, after {@code bundle} first ran.
+     * selected. Called once, on the main thread, after {@code bundle} first ran. Answers null when it follows, else why
+     * {@link Host#eval} is refused.
      */
-    static void start(Host host, Context context, byte[] bundle) {
+    static String start(Host host, Context context, byte[] bundle) {
         String plan = android.system.Os.getenv("EXACT_DEV_PLAN");
-        if (plan == null || !(plan.startsWith("http://") || plan.startsWith("https://"))) return;
-        URL url;
+        URL url = null;
         try {
-            url = new URL(new URL(plan), PATH);
+            if (plan != null && (plan.startsWith("http://") || plan.startsWith("https://"))) url = new URL(new URL(plan), PATH);
         } catch (IOException e) {
-            return;
+            url = null;
+        }
+        if (url == null) {
+            return "eval runs only in a development build that follows development bytecode, from the development plan "
+                    + "an adb launch of the app's DevLoop alias selects";
         }
         if (!developmentApk(context)) {
             host.logFirst("refused development bytecode: this is a production Exact build (dev.exact.development is "
                     + "not true), so the module runs only the bytecode built into it");
-            return;
+            return "eval is refused in a production Exact build (dev.exact.development is not true)";
         }
         if (!developmentBundle()) {
             host.logFirst("refused development bytecode: the module's bundle was built for production (nsx-android.mjs "
                     + "build --release, EXACT_UPDATE_TRUST=production or --bundle), so it runs only the bytecode built "
                     + "into it");
-            return;
+            return "eval is refused: the module's bundle was built for production";
         }
         DevBytecode dev = new DevBytecode(host, url, sha256(bundle));
         Thread thread = new Thread(dev::poll, "nsx-dev-bytecode");
         thread.setDaemon(true);
         thread.start();
         Log.i(TAG, "following development bytecode at " + url);
+        return null;
     }
 
     private static boolean developmentApk(Context context) {
