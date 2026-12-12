@@ -188,15 +188,30 @@ reload logs `reloaded native.ts` and announces `nsx:reload`.
 |---|---|---|---|
 | macOS, iOS Simulator | the build's own `native.hbc`, or `NSX_DEV_PATH=<file>`, polled | `nsx.mjs js <app> [--out <file>]`, `--watch` | builds stamped `release` or `archive` |
 | iPhone | `nsx.mjs js --serve`, long-polled, signed with the build's key | `nsx.mjs js <app> --target ios --serve` | the same |
-| Linux, Windows | `NSX_DEV_PATH=<file>`, read when NativeScript starts and polled | `nsx.mjs js <app> --target linux\|windows --out <file>` | `nsx.mjs build --release` (none of it in the library or shim), and a shim Exact compiles with production trust |
+| Linux, Windows | `NSX_DEV_PATH=<file>`, read when NativeScript starts and polled; without it, `nsx/native.hbc` beside an http `EXACT_DEV_PLAN` URL, long-polled | `nsx.mjs js <app> --target linux\|windows --out <file>`, or served there | `nsx.mjs build --release` (none of it in the library or shim), and a shim Exact compiles with production trust |
 | Android | `nsx/native.hbc` beside Exact's development plan URL (`EXACT_DEV_PLAN`, which only an adb launch of a development APK selects), long-polled | `nsx.mjs js <app> --target android --out <file>`, served there | a production APK (`dev.exact.development` false), or a bundle built with production trust or `--release` |
 
 A file is replaced by renaming a new one over it. Bytecode that does not run is reported and the bundle before it
-stays. On Android the long poll is `GET <url>?after=<SHA-256 of the bytecode last received>`: 200 with other
-bytecode, or 204 when there is none after a hold; it travels over a plain socket, which Android's cleartext policy
-does not govern, as Exact's own transport does (`android/dev-bytecode-test.mjs` checks the reload and both
-refusals on a device). An Android development build's metadata is still the build's, so reloaded code that names a
-class the built bundle did not finds it undefined.
+stays. The long poll, the same on Android, Linux and Windows, is `GET <url>?after=<SHA-256 of the bytecode last
+received>`: 200 with other bytecode, or 204 (or 304) when there is none after a hold. Android sends http over a
+socket of its own, which its cleartext policy does not govern, as Exact's own transport does; the desktop library
+fetches http only. Trust is the transport's: on Android only an adb launch selects a development plan, as for Exact
+itself. A production APK carrying a development bundle cannot be exercised from adb, since Exact sets no
+`EXACT_DEV_PLAN` there; the bundle's own refusal is checked with a development APK.
+
+A development Android build describes all of android.jar, the app's locked libraries and Exact's host classes, and
+keeps every class whole and by name, so reloaded code reaches classes the built bundle never named; release builds
+keep the filtered metadata and keep rules. That costs nsdroid's development APK 5.9 MB (50.2 to 56.1 MB) and its
+first attach after install 14 ms (22 to 36 ms; later launches 9 to 12 ms).
+
+`nsx_eval`, an agent's `runOnDevice`, runs Hermes bytecode in the module's VM and answers JSON (`{"value"}`,
+`{"error"}`, or `{"pending":<n>}` for `nsx_eval_poll`), only while development bytecode is followed; release builds
+compile it out or refuse it. The VM compiles no source: compile the snippet with the pinned hermesc and
+`-emit-async-break-check` (`nsx.mjs js <app> --target linux|windows --eval <file.js> --out <file>` does, naming
+its identifiers to the Linux runtime first). Apple: `nsx_eval` in bridge/nsx.h; Linux and Windows: the same pair in
+desktop/nsx_desktop.h; Android: `org.nativescript.exact.Host.eval(byte[])` and `evalPoll(long)` on the main thread
+(`android/eval-probe` calls them in the app's process). `desktop/test/run.mjs` and `android/dev-bytecode-test.mjs`
+check the reload by file and URL, eval, and each refusal.
 
 ## Layout
 

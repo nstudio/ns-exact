@@ -178,10 +178,12 @@ Each step below ends with something to drive and check. Before any device or new
   production trust references no `nsx_dev_bytecode`. Android follows Exact's own dev loop: `nsx/native.hbc` beside
   its `EXACT_DEV_PLAN` URL, long-polled (`android/dev-bytecode-test.mjs` on the emulator: the reload; a development
   APK with a production bundle logs its refusal and asks nothing; a production APK asks nothing; runtime
-  `0.1.0-dev.7`). Next: a development APK that describes the whole SDK, so reloaded code reaches any class
-  (android.jar's metadata is 2.4 MB, 0.8 MB deflated, against nsdroid's 0.72 MB; libraries also need keep rules, since R8 shrinks the development APK); `nsx_eval` (an
-  agent's `runOnDevice`) off Apple; Exact's Windows host reads a development plan file once, at launch, and polls
-  only a URL, so the Contract and `app.ts` half reloads there over its dev loop's URL alone.
+  `0.1.0-dev.7`). Since then: Linux and Windows also long-poll `nsx/native.hbc` beside an http `EXACT_DEV_PLAN` (the seam test
+  serves one: 22 checks on WSL, 18 with `--release`, 24 on Windows 11); `nsx_eval` on all three (desktop/nsx_desktop.h, Android
+  `Host.eval`, runtime `0.1.0-dev.8`); a development APK describes its whole classpath and keeps every class (+5.9 MB,
+  first attach +14 ms). Open: Exact's Windows host reads a development plan file once, at launch, and polls only a
+  URL, so the Contract and `app.ts` half reloads there over its dev loop's URL alone; the desktop library fetches
+  http only.
 - **Lower deployment targets:** the bundled libffi is built for iOS 26.4 and macOS 26.0; build it for the oldest
   targets Exact supports.
 - **Where the memory goes:** rebuild `apps/ab-swift-1` and `apps/ab-ns-1` for the simulator, launch each, and diff
