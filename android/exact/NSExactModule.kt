@@ -3,7 +3,8 @@
 //
 // Exact makes the module with each session, before first pixel, so NativeScript starts only at the module's first
 // call, later or view. The VM lives on the main thread: `call`, which Exact makes on the session's thread, runs there
-// while the session waits.
+// while the session waits. The main thread itself waits for the session's thread at times (after the first frame,
+// Back, an accessibility action), so a call made then cannot run until one of them gives up: it is refused instead.
 package exact.app
 
 import android.content.Context
@@ -24,6 +25,8 @@ import org.nativescript.exact.Host
 import java.util.IdentityHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class Module : ExactModule() {
     internal companion object {
@@ -33,6 +36,13 @@ class Module : ExactModule() {
         // Longer than any turn Exact's data source budgets for a call; past it the session stops waiting, and the
         // call's answer, when it comes, is dropped.
         const val CALL_WAIT_MS = 2_000L
+
+        // Longer than Exact's own timed waits on the main thread (a touch's 5 ms, the cold draw's 14 ms), so a main
+        // thread parked this long is waiting for the calling thread.
+        const val PARKED_MS = 50L
+        private const val POLL_MS = 2L
+        private const val RETRIES = 3
+        private const val RELOAD = "nsx:reload"
 
         @Volatile var current: Module? = null
     }
@@ -48,6 +58,7 @@ class Module : ExactModule() {
     private val sizes = HashMap<Int, SizeF>()
     private val waits = HashSet<Int>()
     private val tickers = HashMap<Int, Choreographer.FrameCallback>()
+    private val refusals = AtomicInteger()
 
     init {
         current = this
@@ -84,18 +95,46 @@ class Module : ExactModule() {
     private fun running(): Host = started() ?: throw IllegalStateException("NativeScript did not start: $startError")
 
     override fun call(request: JSONObject): JSONObject {
-        if (Looper.myLooper() == Looper.getMainLooper()) return callHere(request)
+        val mainThread = Looper.getMainLooper().thread
+        if (Thread.currentThread() === mainThread) return callHere(request)
         val done = CountDownLatch(1)
+        // Whoever takes it first decides: the main thread runs the call, or the caller gives it up and it never runs.
+        val taken = AtomicBoolean()
         var answer: JSONObject? = null
         var failure: Throwable? = null
         main.post {
+            if (!taken.compareAndSet(false, true)) return@post
             try { answer = callHere(request) } catch (e: Throwable) { failure = e } finally { done.countDown() }
         }
-        if (!done.await(CALL_WAIT_MS, TimeUnit.MILLISECONDS)) {
-            throw IllegalStateException("native.call waited $CALL_WAIT_MS ms for the main thread")
+        val began = System.nanoTime()
+        var parkedSince = 0L
+        while (!done.await(POLL_MS, TimeUnit.MILLISECONDS)) {
+            val now = System.nanoTime()
+            parkedSince = if (!parked(mainThread)) 0L else if (parkedSince == 0L) now else parkedSince
+            if (parkedSince != 0L && now - parkedSince >= PARKED_MS * 1_000_000 && taken.compareAndSet(false, true)) {
+                // Exact fails a resource whose answer threw and never asks it again by itself: answers that watch
+                // nsx:reload are asked again once the main thread is free, a few times at most until a call runs.
+                if (refusals.incrementAndGet() <= RETRIES) main.post { if (client != 0) context.changed(RELOAD) }
+                throw IllegalStateException(
+                    "native.call can't run now: Android's main thread, where NativeScript runs, is waiting for the " +
+                        "thread making this call (Exact's first frame, Back, an accessibility action). An answer " +
+                        "that watches nsx:reload is asked again; one asked for then can await native.later instead, " +
+                        "which never makes Exact's thread wait"
+                )
+            }
+            if (now - began >= CALL_WAIT_MS * 1_000_000) {
+                taken.set(true)
+                throw IllegalStateException("native.call waited $CALL_WAIT_MS ms for the main thread")
+            }
         }
+        refusals.set(0)
         failure?.let { throw it }
         return answer!!
+    }
+
+    private fun parked(thread: Thread) = when (thread.state) {
+        Thread.State.WAITING, Thread.State.TIMED_WAITING, Thread.State.BLOCKED -> true
+        else -> false
     }
 
     private fun callHere(request: JSONObject): JSONObject {
