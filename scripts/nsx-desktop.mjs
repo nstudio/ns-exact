@@ -5,7 +5,7 @@
 //
 //   bun scripts/nsx-desktop.mjs check <app dir> [--target linux|windows] [--json]   type-check the modules; build runs it first
 //   bun scripts/nsx-desktop.mjs build <app dir> [--target linux|windows] [--triple <rust triple>] [--no-check] [--release] [--probe] [--no-install] [--no-build]
-//   bun scripts/nsx-desktop.mjs js <app dir> --out <file> [--target linux|windows] [--triple <rust triple>] [--no-check]
+//   bun scripts/nsx-desktop.mjs js <app dir> --out <file> [--target linux|windows] [--triple <rust triple>] [--no-check] [--eval <file.js>]
 //
 // writes <app>/.nsx/<target>/package, @ns-exact/native-module:
 //   - native/native.hbc: one Hermes bytecode file of bridge/runtime.ts, the app's own module and each NativeScript
@@ -19,7 +19,9 @@
 // js writes only the bundle's bytecode, as a new file renamed over <file>: what a development build launched with
 // NSX_DEV_PATH=<file> runs in place of its own and reloads in the same VM (desktop/nsx_desktop.h nsx_dev_bytecode).
 // A build with --release leaves that out of the library and the shim, and the shim refuses it when Exact builds the
-// app with production trust (EXACT_UPDATE_TRUST=production).
+// app with production trust (EXACT_UPDATE_TRUST=production). With --eval it compiles that script alone, as nsx_eval
+// takes it (the VM compiles no source); on Linux the script first names its identifiers to the runtime, as the bundle
+// does.
 //
 // The app's module is modules/linux/native.ts (native.linux.ts where there is one). A package's Linux implementation
 // is linux/native.ts in a package the app depends on directly. Windows reads modules/windows and windows/native.ts
@@ -62,7 +64,7 @@ import { inputsDigest as nsWindowsInputs } from './build-ns-windows.mjs';
 const root = resolve(import.meta.dir, '..');
 const [verb, appArg, ...rest] = process.argv.slice(2);
 if (!['build', 'check', 'js'].includes(verb) || !appArg) {
-  console.error('usage: nsx-desktop.mjs check|build|js <app dir> [--target linux|windows] [--triple <rust triple>] [--json] [--no-check] [--release] [--probe] [--no-install] [--no-build] [--out <file>]');
+  console.error('usage: nsx-desktop.mjs check|build|js <app dir> [--target linux|windows] [--triple <rust triple>] [--json] [--no-check] [--release] [--probe] [--no-install] [--no-build] [--out <file>] [--eval <file.js>]');
   process.exit(2);
 }
 const option = (name) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
@@ -263,6 +265,20 @@ const hermesFor = (t) => {
 };
 const hermes = hermesFor(triple);
 const hermesc = resolve(hermes.dir, hermes.receipt.compiler?.binary ?? 'bin/hermesc');
+// Every identifier but a property after a dot: the Linux runtime keeps those the metadata declares and no global has.
+const nativeNames = (code) => [...new Set(code.match(/(?<![.\w$])[A-Za-z_$][\w$]*/g))].sort();
+
+if (verb === 'js' && option('--eval')) {
+  let code = readFileSync(resolve(option('--eval')), 'utf8');
+  if (!mac && !windows) code = `typeof __nsxNativeGlobals === 'function' && __nsxNativeGlobals(${JSON.stringify(nativeNames(code))});\n${code}`;
+  const js = resolve(gen, 'eval.js'), staging = `${outFile}.${process.pid}.tmp`;
+  writeFileSync(js, code);
+  mkdirSync(dirname(outFile), { recursive: true });
+  // Relative, as stack traces show it.
+  run(hermesc, ['-O', '-emit-async-break-check', '-Xes6-block-scoping', '-emit-binary', '-out', staging, 'eval.js', '-w'], { cwd: gen });
+  renameSync(staging, outFile);
+  process.exit(0);
+}
 
 // libhermesNapi for the triple, built from these hermes-napi/ sources against this bundle.
 const napi = resolve(homedir(), '.cache/ns-exact/hermes-napi', triple, 'out');
@@ -339,8 +355,7 @@ const hbc = await timed('bytecode', async () => {
   let code = await built.outputs[0].text();
   // On Linux the library carries NativeScript's Linux runtime.
   if (!mac && !windows) {
-    // Every identifier but a property after a dot: the runtime keeps those the metadata declares and no global has.
-    const names = [...new Set(code.match(/(?<![.\w$])[A-Za-z_$][\w$]*/g))].sort();
+    const names = nativeNames(code);
     if (linuxRuntime) linuxRuntime.names = names.length;
     code = `__nsxNativeGlobals(${JSON.stringify(names)});\n${code}`;
   }

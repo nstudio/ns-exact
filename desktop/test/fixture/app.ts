@@ -13,6 +13,8 @@ const sources: Sources = {
     try {
       if (!native?.available) return { text: 'no native module' };
       started = true;
+      // The shim's probe build reads <name>.hbc from NSX_PROBE_EVAL_DIR and answers what nsx_eval did.
+      if (op === 'eval') return { text: JSON.stringify(native.call({ 'nsx:eval': ms })) };
       if (op === 'package') return { text: JSON.stringify(native.call({ 'nsx:package': '@ns-exact/seam-package', name: 'echo', args: { text: 'from app.ts' } })) };
       const request = { op, ms: Number(ms) };
       const answer = ['work', 'bump', 'tick', 'timers', 'winrt', 'glib'].includes(op) ? await native.later(request) : native.call(request);

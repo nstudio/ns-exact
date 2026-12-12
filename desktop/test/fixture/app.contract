@@ -36,6 +36,14 @@ component Fixture
         text "WinRT async"
       button press=ask("reload", "0") testId="reload"
         text "Which bundle runs"
+      button press=ask("eval", "value") testId="eval-value"
+        text "Evaluate a value"
+      button press=ask("eval", "error") testId="eval-error"
+        text "Evaluate a throw"
+      button press=ask("eval", "pending") testId="eval-pending"
+        text "Evaluate a later value"
+      button press=ask("eval", "native") testId="eval-native"
+        text "Evaluate a native call"
       text counter.text testId="counter"
       match last
         case some(answer)
