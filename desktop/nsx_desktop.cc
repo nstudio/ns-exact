@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -114,6 +115,9 @@ struct Timer {
   uint64_t client;
   uint64_t token;
 };
+// Set in a token that is a global timer's (setTimeout's) id rather than a session.after token from bridge/runtime.ts,
+// whose tokens count up from 1 and never reach it.
+constexpr uint64_t kGlobalTimer = 1ull << 52;
 std::mutex &mu = *new std::mutex;
 std::condition_variable &wake = *new std::condition_variable;
 std::deque<std::function<void()>> &tasks = *new std::deque<std::function<void()>>;
@@ -224,6 +228,20 @@ std::vector<NapiAttach> &napiPending() {
 // Set, under napiMu, once the env exists and the pending attaches are taken: a later attach runs on the JS thread.
 bool napiOpen = false;
 
+// One setTimeout or setInterval. Times are ms on its owner's clock (the host's `now`, else the library's).
+struct JsTimer {
+  jsi::Value callback;
+  jsi::Value self;
+  std::vector<jsi::Value> args;
+  // The client whose turn made it (or the only client attached), whose detach drops it; 0 for none.
+  uint64_t owner = 0;
+  bool repeats = false;
+  double interval = 0;
+  double start = 0;
+  double due = 0;
+  int nesting = 0;
+};
+
 struct VM {
   std::unique_ptr<facebook::hermes::HermesRuntime> rt;
   napi_env env = nullptr;
@@ -238,6 +256,10 @@ struct VM {
   std::string startError;
   // What starting cost, logged once to the first client.
   std::string startCost;
+  std::map<uint64_t, JsTimer> jsTimers;
+  uint64_t nextJsTimer = 1;
+  // The nesting level of the timer whose callback is running, 0 outside one.
+  int timerNesting = 0;
 };
 
 // The bridge caches JSI values it never releases, so the VM lives for the process. JS thread only.
@@ -322,8 +344,12 @@ bool guarded(uint64_t client, char **error, Fn &&fn, bool budget = true) {
   return ok;
 }
 
+void fireJsTimer(uint64_t client, uint64_t id);
+
 void fireTimer(const Timer &timer) {
-  if (!vm || !vm->rt || !vm->clients.count(timer.client)) return;
+  if (!vm || !vm->rt) return;
+  if (timer.token & kGlobalTimer) return fireJsTimer(timer.client, timer.token & ~kGlobalTimer);
+  if (!vm->clients.count(timer.client)) return;
   guarded(timer.client, nullptr, [&] {
     seam().getPropertyAsFunction(*vm->rt, "fireAfter").call(*vm->rt, static_cast<double>(timer.client), static_cast<double>(timer.token));
   });
@@ -417,6 +443,129 @@ void installHost() {
   rt.global().setProperty(rt, "__nsxHost", host);
 }
 
+// setTimeout, setInterval, clearTimeout and clearInterval, as NativeScript's runtimes give them (the Android
+// runtime's Timers is the model): each callback is a turn of its own on the JS thread, microtasks drained after it;
+// it gets the extra arguments, and as `this` the object setTimeout was called on, else the global. Timers due
+// together fire in the order they were made. A delay that is not a positive number is 0, and past 2^31 - 1 ms it is
+// that. From the fifth nested level on, a delay under 4 ms is 4 ms. An interval keeps to multiples of its period
+// from its start, skipping those it missed. A host that gives `after` drives the timers its client owns, so the
+// agent's clock moves them as it moves session.after; otherwise the library's loop does, on its own clock.
+uint64_t timerOwner() {
+  if (vm->current && vm->clients.count(vm->current)) return vm->current;
+  return vm->clients.size() == 1 ? vm->clients.begin()->first : 0;
+}
+
+double clockOf(uint64_t owner) {
+  const NSXDesktopHost *host = hostFor(owner);
+  return host && host->now ? host->now(host->ctx) : msSince(loadedAt);
+}
+
+void armJsTimer(uint64_t id, JsTimer &t, int nesting) {
+  double now = clockOf(t.owner);
+  t.nesting = nesting + 1;
+  if (t.nesting >= 5 && t.interval < 4) {
+    t.interval = 4;
+    t.start = now;
+  }
+  t.due = t.interval <= 0 ? now : t.start + t.interval * (std::floor(std::max(now - t.start, 0.0) / t.interval) + 1);
+  uint64_t token = kGlobalTimer | id;
+  const NSXDesktopHost *host = hostFor(t.owner);
+  if (host && host->after) {
+    host->after(host->ctx, token, t.due - now);
+    return;
+  }
+  // On the library's clock the due time is exact, so timers made in order stay in order.
+  auto due = host && host->now ? Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(t.due - now))
+                               : loadedAt + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(t.due));
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    timers.emplace(due, Timer{t.owner, token});
+  }
+  notify();
+}
+
+void disarmJsTimer(uint64_t id, const JsTimer &t) {
+  uint64_t token = kGlobalTimer | id;
+  const NSXDesktopHost *host = hostFor(t.owner);
+  if (host && host->after) {
+    if (host->cancel_after) host->cancel_after(host->ctx, token);
+    return;
+  }
+  std::lock_guard<std::mutex> lock(mu);
+  for (auto it = timers.begin(); it != timers.end();) {
+    if (it->second.token == token) it = timers.erase(it);
+    else ++it;
+  }
+}
+
+void fireJsTimer(uint64_t client, uint64_t id) {
+  auto found = vm->jsTimers.find(id);
+  if (found == vm->jsTimers.end() || found->second.owner != client) return;
+  jsi::Runtime &rt = *vm->rt;
+  JsTimer &t = found->second;
+  int nesting = t.nesting;
+  jsi::Value callback(rt, t.callback), self(rt, t.self);
+  std::vector<jsi::Value> args;
+  for (const auto &a : t.args) args.emplace_back(rt, a);
+  // An interval is armed again before its callback, which may clear it.
+  if (t.repeats) {
+    t.start = t.due;
+    armJsTimer(id, t, nesting);
+  } else {
+    vm->jsTimers.erase(found);
+  }
+  vm->timerNesting = nesting;
+  guarded(client, nullptr, [&] {
+    callback.getObject(rt).getFunction(rt).callWithThis(rt, self.getObject(rt), static_cast<const jsi::Value *>(args.data()), args.size());
+  });
+  vm->timerNesting = 0;
+}
+
+double delayOf(jsi::Runtime &rt, const jsi::Value &v) {
+  double ms = 0;
+  if (v.isNumber()) ms = v.getNumber();
+  else if (v.isBool()) ms = v.getBool() ? 1 : 0;
+  else if (v.isString()) ms = std::strtod(v.getString(rt).utf8(rt).c_str(), nullptr);
+  return ms > 0 ? std::min(ms, 2147483647.0) : 0;
+}
+
+void installTimers() {
+  jsi::Runtime &rt = *vm->rt;
+  jsi::Object global = rt.global();
+  auto set = [&](const char *name, bool repeats) {
+    global.setProperty(rt, name, jsi::Function::createFromHostFunction(
+        rt, jsi::PropNameID::forAscii(rt, name), 2,
+        [name, repeats](jsi::Runtime &r, const jsi::Value &self, const jsi::Value *args, size_t count) -> jsi::Value {
+          if (!count || !args[0].isObject() || !args[0].getObject(r).isFunction(r))
+            throw jsi::JSError(r, r.global().getPropertyAsFunction(r, "TypeError").callAsConstructor(
+                r, jsi::String::createFromUtf8(r, std::string(name) + " takes a function; this VM compiles no source, so no string of code")));
+          uint64_t id = vm->nextJsTimer++;
+          JsTimer &t = vm->jsTimers[id];
+          t.callback = jsi::Value(r, args[0]);
+          t.self = self.isObject() ? jsi::Value(r, self) : jsi::Value(r.global());
+          for (size_t i = 2; i < count; i++) t.args.emplace_back(r, args[i]);
+          t.owner = timerOwner();
+          t.repeats = repeats;
+          t.interval = count > 1 ? delayOf(r, args[1]) : 0;
+          t.start = clockOf(t.owner);
+          armJsTimer(id, t, vm->timerNesting);
+          return jsi::Value(static_cast<double>(id));
+        }));
+  };
+  set("setTimeout", false);
+  set("setInterval", true);
+  auto clear = [](jsi::Runtime &, const jsi::Value &, const jsi::Value *args, size_t count) -> jsi::Value {
+    uint64_t id = count ? number(args[0]) : 0;
+    auto found = vm->jsTimers.find(id);
+    if (found == vm->jsTimers.end()) return jsi::Value::undefined();
+    disarmJsTimer(id, found->second);
+    vm->jsTimers.erase(found);
+    return jsi::Value::undefined();
+  };
+  global.setProperty(rt, "clearTimeout", jsi::Function::createFromHostFunction(rt, jsi::PropNameID::forAscii(rt, "clearTimeout"), 1, clear));
+  global.setProperty(rt, "clearInterval", jsi::Function::createFromHostFunction(rt, jsi::PropNameID::forAscii(rt, "clearInterval"), 1, clear));
+}
+
 // `exception` as a string, empty when it has none.
 std::string napiText(napi_env env, napi_value exception) {
   napi_value text = nullptr;
@@ -502,6 +651,7 @@ std::unique_ptr<facebook::hermes::HermesRuntime> makeRuntime() {
 
 // After a failed start: the env shuts down before the Runtime it points into is destroyed, and is deleted after.
 void stopped() {
+  vm->jsTimers.clear();
   if (vm->env) hermes_napi_c_shutdown_env(vm->env);
   vm->rt.reset();
   if (vm->env) hermes_napi_c_delete_env(vm->env);
@@ -540,6 +690,7 @@ bool start(std::shared_ptr<OwnedBytes> bytes, std::string &error) {
     vm->napiHost.fatal_exception = napiFatal;
     vm->env = hermes ? hermes_napi_c_create_env(hermes->getVMRuntimeUnsafe(), &vm->napiHost) : nullptr;
     if (!vm->env) throw std::runtime_error("no Node-API env over the module's Hermes");
+    installTimers();
     std::vector<NapiAttach> attached;
     {
       std::lock_guard<std::mutex> lock(napiMu());
@@ -618,6 +769,10 @@ NSX_API void nsx_detach(uint64_t client) {
       seam().getPropertyAsFunction(*vm->rt, "detach").call(*vm->rt, static_cast<double>(client));
     });
     vm->clients.erase(client);
+    for (auto it = vm->jsTimers.begin(); it != vm->jsTimers.end();) {
+      if (it->second.owner == client) it = vm->jsTimers.erase(it);
+      else ++it;
+    }
     std::lock_guard<std::mutex> lock(mu);
     for (auto it = timers.begin(); it != timers.end();) {
       if (it->second.client == client) it = timers.erase(it);
