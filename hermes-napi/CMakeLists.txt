@@ -34,14 +34,18 @@ foreach(var CMAKE_C_FLAGS CMAKE_CXX_FLAGS CMAKE_CXX_STANDARD CMAKE_CXX_STANDARD_
 endforeach()
 set(HERMES_NAPI_ROOT ${CMAKE_CURRENT_SOURCE_DIR})
 
-# The bundle's VM, which everything that runs JavaScript here links: never one built from HERMES_SRC.
-foreach(lib hermesvm_a jsi boost_context)
+# The bundle's VM, which everything that runs JavaScript here links: never one built from HERMES_SRC. Its
+# archives and system libraries are the receipt's linkDirectives (scripts/build-hermes-napi.mjs).
+set(HERMES_BUNDLE_ARCHIVES "hermesvm_a;jsi;boost_context" CACHE STRING "The bundle's archives, in link order")
+set(HERMES_BUNDLE_SYSTEM_LIBS "" CACHE STRING "System libraries the bundle's archives need")
+add_library(bundle_vm INTERFACE)
+foreach(lib ${HERMES_BUNDLE_ARCHIVES})
   add_library(bundle_${lib} STATIC IMPORTED GLOBAL)
   set_target_properties(bundle_${lib} PROPERTIES
     IMPORTED_LOCATION "${HERMES_BUNDLE}/lib/${CMAKE_STATIC_LIBRARY_PREFIX}${lib}${CMAKE_STATIC_LIBRARY_SUFFIX}")
+  target_link_libraries(bundle_vm INTERFACE bundle_${lib})
 endforeach()
-add_library(bundle_vm INTERFACE)
-target_link_libraries(bundle_vm INTERFACE bundle_hermesvm_a bundle_jsi bundle_boost_context)
+target_link_libraries(bundle_vm INTERFACE ${HERMES_BUNDLE_SYSTEM_LIBS})
 if(APPLE)
   target_link_libraries(bundle_vm INTERFACE "-framework Foundation" icucore)
 elseif(UNIX)

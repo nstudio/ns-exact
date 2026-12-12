@@ -115,17 +115,25 @@ Each step below ends with something to drive and check. Before any device or new
   `apps/nsdroid` runs in development and production APKs). `bun scripts/nsx.mjs build <app> --target android --exact`
   writes the bundle, the app's metadata and `NSExactNames.kt` into `modules/android`, then runs Exact's build. Next:
   publish `org.nativescript.exact:runtime` to Maven Central, which retires `scripts/maven-dev.mjs`.
-- **Linux, then Windows.** In place, verified on a Mac: Node-API on the Hermes Exact pins, no Hermes patch
-  (`hermes-napi/`, all 1056 upstream unit tests on the bundle's VM); the painted hosts' seam (`desktop/`), a VM on a
-  JS thread of its own with a Node-API env; and `nsx.mjs build <app> --target linux`, which generates the one package
-  an app's single native slot takes, carrying the app's module and every NativeScript package. `desktop/test/run.mjs`
-  drives it through Exact's Linux host built for the Mac (9 checks). Next, on a Linux machine (x86_64 and aarch64):
-  `bun scripts/build-hermes-napi.mjs`, then the seam test, which builds `libnsx.so` (the version script, ICU and
-  `-Bsymbolic` are untried); then linux-runtime's `linux-napi` attached through `nsx_napi_attach`, its global-object
-  Proxy reworked in the runtime, and typings for `nsx.mjs check`. A package reached from Contract by name, as on
-  Apple, would need a Rust adapter per package as each package's Linux implementation, forwarding to the same
-  library. Windows waits on Exact linking a package's library for Windows targets (`libraryFor` refuses them); the
-  module dir there is `modules/windows`, else `modules/linux`.
+- **Linux, then Windows.** In place: Node-API on the Hermes Exact pins, no Hermes patch (`hermes-napi/`, upstream's
+  unit tests on the bundle's VM: 1056 on macOS and x86_64 Linux, 1053 on Windows x64); the painted hosts' seam
+  (`desktop/`), a VM on a JS thread of its own with a Node-API env; and `nsx.mjs build <app> --target linux|windows`,
+  which generates the one package an app's single native slot takes, carrying the app's module and every
+  NativeScript package. `desktop/test/run.mjs` passes its 9 checks through Exact's Linux host on x86_64 Linux
+  (`libnsx.so`: 8.1 MB stripped, 3.4 MB zipped, exporting only `nsx_*` and Node-API; the first call starts the VM in
+  about 7 ms) and built for the Mac, and with `--target windows` through Exact's Windows host on Windows 11 x64
+  (`nsx.dll`: 3.8 MB, 1.7 MB zipped, on Windows' own ICU; first call about 4 ms).
+  Linking the VM into a shared object needs two things the bundle's Linux archives lack, built for an executable
+  (`-fPIE`): ICU's `putil` is recompiled `-fPIC` from the receipt's ICU commit, and terminfo is the system's
+  `libtinfo.so.6`. Ask ibex to build ICU and terminfo `-fPIC` and both go. Next: aarch64 Linux; linux-runtime's
+  `linux-napi` attached through `nsx_napi_attach`, its global-object Proxy reworked in the runtime; typings for
+  `nsx.mjs check`. A package reached from Contract by name, as on Apple, would need a Rust adapter per package as
+  each package's Linux implementation, forwarding to the same library. Windows is development only until Exact
+  links a package's `native.library` on Windows (`libraryFor` refuses it): the shim loads `nsx.dll` from beside
+  the executable or where the build wrote it, and a release build is refused. Besides `nsx_*` and Node-API,
+  `nsx.dll` exports what its archives mark `dllexport`: about 220 Hermes symbols and the 16 `hermes_napi_*`
+  entry points; nothing binds to them. The module dir there is `modules/windows`, else
+  `modules/linux`.
 - **Lower deployment targets:** the bundled libffi is built for iOS 26.4 and macOS 26.0; build it for the oldest
   targets Exact supports.
 - **Where the memory goes:** rebuild `apps/ab-swift-1` and `apps/ab-ns-1` for the simulator, launch each, and diff

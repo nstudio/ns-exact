@@ -2455,7 +2455,8 @@ TEST_F(NapiTestFixture, DefineProperties_NotObject) {
   napi_value num = nullptr;
   ASSERT_EQ(napi_ok, napi_create_double(env_, 42.0, &num));
 
-  napi_property_descriptor props[] = {};
+  // One element, none passed: MSVC rejects a zero-length array.
+  napi_property_descriptor props[1] = {};
   EXPECT_EQ(napi_object_expected, napi_define_properties(env_, num, 0, props));
 
   closeScope(env_, scope);

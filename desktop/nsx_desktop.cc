@@ -40,12 +40,12 @@
 #endif
 
 #if defined(_WIN32)
-#define NSX_EXPORT __declspec(dllexport)
+#define NSX_API __declspec(dllexport)
 #else
-#define NSX_EXPORT __attribute__((visibility("default")))
+#define NSX_API __attribute__((visibility("default")))
 #endif
 
-// Only nsx_* (NSX_EXPORT) and Node-API (by the link) are exported; Hermes and JSI stay hidden, so the library
+// Only nsx_* (NSX_API) and Node-API (by the link) are exported; Hermes and JSI stay hidden, so the library
 // never binds to a Hermes the host executable links, nor that to it.
 #include "nsx_desktop.h"
 
@@ -516,7 +516,7 @@ bool sameBytes(const OwnedBytes &a, const uint8_t *b, size_t length) { return a.
 
 extern "C" {
 
-NSX_EXPORT uint64_t nsx_attach(const char *module, const NSXDesktopHost *host, const uint8_t *bytecode, size_t length, char **error) {
+NSX_API uint64_t nsx_attach(const char *module, const NSXDesktopHost *host, const uint8_t *bytecode, size_t length, char **error) {
   std::string name = module ? module : "";
   NSXDesktopHost copy = host ? *host : NSXDesktopHost{};
   // Copied on the caller's thread: the bytes need not outlive this call.
@@ -550,7 +550,7 @@ NSX_EXPORT uint64_t nsx_attach(const char *module, const NSXDesktopHost *host, c
   });
 }
 
-NSX_EXPORT void nsx_detach(uint64_t client) {
+NSX_API void nsx_detach(uint64_t client) {
   onJs<int>([&] {
     if (!vm || !vm->rt || !vm->clients.count(client)) return 0;
     guarded(client, nullptr, [&] {
@@ -566,9 +566,9 @@ NSX_EXPORT void nsx_detach(uint64_t client) {
   });
 }
 
-NSX_EXPORT void nsx_free(char *text) { free(text); }
+NSX_API void nsx_free(char *text) { free(text); }
 
-NSX_EXPORT char *nsx_call(uint64_t client, const char *request, char **error) {
+NSX_API char *nsx_call(uint64_t client, const char *request, char **error) {
   std::string body = request ? request : "";
   return onJs<char *>([&]() -> char * {
     if (!vm || !vm->rt || !vm->clients.count(client)) {
@@ -585,7 +585,7 @@ NSX_EXPORT char *nsx_call(uint64_t client, const char *request, char **error) {
   });
 }
 
-NSX_EXPORT void nsx_later(uint64_t client, const char *request, uint64_t token) {
+NSX_API void nsx_later(uint64_t client, const char *request, uint64_t token) {
   std::string body = request ? request : "";
   post([client, body, token] {
     if (!vm || !vm->rt || !vm->clients.count(client)) return;
@@ -605,11 +605,11 @@ NSX_EXPORT void nsx_later(uint64_t client, const char *request, uint64_t token) 
   });
 }
 
-NSX_EXPORT void nsx_fire_after(uint64_t client, uint64_t token) {
+NSX_API void nsx_fire_after(uint64_t client, uint64_t token) {
   post([client, token] { fireTimer(Timer{client, token}); });
 }
 
-NSX_EXPORT void nsx_tick(uint64_t client, uint64_t token, double now, double seq) {
+NSX_API void nsx_tick(uint64_t client, uint64_t token, double now, double seq) {
   post([client, token, now, seq] {
     if (!vm || !vm->rt || !vm->clients.count(client)) return;
     guarded(client, nullptr, [&] {
@@ -618,11 +618,11 @@ NSX_EXPORT void nsx_tick(uint64_t client, uint64_t token, double now, double seq
   });
 }
 
-NSX_EXPORT int nsx_running(void) { return running ? 1 : 0; }
+NSX_API int nsx_running(void) { return running ? 1 : 0; }
 
-NSX_EXPORT uint64_t nsx_thread_id(void) { return threadId(); }
+NSX_API uint64_t nsx_thread_id(void) { return threadId(); }
 
-NSX_EXPORT void nsx_napi_attach(NSXNapiAttachFn fn, void *ctx) {
+NSX_API void nsx_napi_attach(NSXNapiAttachFn fn, void *ctx) {
   if (!fn) return;
   {
     std::lock_guard<std::mutex> lock(napiMu());
