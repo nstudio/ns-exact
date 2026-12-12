@@ -50,6 +50,13 @@ defineModule((session) => ({           // made once per session; session is its 
   work goes into a Promise that a native completion handler settles. Hermes cannot stop a single native call
   that blocks (`NSProcessInfo.hostName` resolves the host's name on the network): the entry then finishes, and
   `logs` says `native.ts ran N ms, over its 100 ms budget, in native calls Hermes cannot stop`.
+- **`call` on Android:** Exact asks it on its own thread, which waits while the main thread runs it. The main thread
+  in turn waits for Exact's thread after the first frame, on Back and on an accessibility action, so a `call` made
+  then can't run: it is refused within about 50 ms (`native.call can't run now: …`) rather than holding both
+  threads, and once the main thread is free the module raises `nsx:reload`, so an answer that watches it is asked
+  again (up to three refusals in a row). Exact fails a resource whose answer threw and asks it again only for a
+  topic, so an answer that calls native code watches `nsx:reload`, or awaits `native.later`, which never makes
+  Exact's thread wait.
 - **Agent input:** a view's `agentInput(input)` takes the driver's `type`: `{text}` replaces its value, `{key,
   phase}` presses a key; throw before changing anything to refuse. On the Mac, `agent macos "type slider 80"` reaches
   it. Exact's iOS driver does not send `type` to native views yet, so on iOS drive a native view with `--touch platform`: for a slider,
