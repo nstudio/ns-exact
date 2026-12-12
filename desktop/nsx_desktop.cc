@@ -31,6 +31,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <psapi.h>
+#pragma comment(lib, "user32.lib")
 #elif defined(__APPLE__)
 #include <mach/mach.h>
 #include <pthread.h>
@@ -107,8 +108,8 @@ double residentMB() {
 
 double msSince(Clock::time_point from) { return std::chrono::duration<double, std::milli>(Clock::now() - from).count(); }
 
-// The JS thread's loop: tasks first, then due timers. Guarded by `mu`. Never destroyed: the detached JS thread
-// may still wait on them while the process exits.
+// The JS thread's loop: tasks first, then due timers, and on Windows its window messages before both. Guarded by
+// `mu`. Never destroyed: the detached JS thread may still wait on them while the process exits.
 struct Timer {
   uint64_t client;
   uint64_t token;
@@ -123,10 +124,36 @@ std::atomic<bool> running{false};
 
 void fireTimer(const Timer &timer);
 
+#if defined(_WIN32)
+void dispatchMessages();
+
+// On Windows the JS thread is a UI thread too: a runtime attached there (NativeScript's Windows runtime) makes it a
+// single-threaded apartment with a DispatcherQueue, whose work, WinRT's completions and COM's calls in arrive as
+// window messages. So the loop waits on the thread's message queue as well as on this event.
+HANDLE wakeEvent() {
+  static HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  return event;
+}
+#endif
+
+void notify() {
+  wake.notify_one();
+#if defined(_WIN32)
+  SetEvent(wakeEvent());
+#endif
+}
+
 void loop() {
   onJsThread = true;
   std::unique_lock<std::mutex> lock(mu);
   for (;;) {
+#if defined(_WIN32)
+    if (HIWORD(GetQueueStatus(QS_ALLINPUT))) {
+      lock.unlock();
+      dispatchMessages();
+      lock.lock();
+    }
+#endif
     if (!tasks.empty()) {
       auto task = std::move(tasks.front());
       tasks.pop_front();
@@ -139,10 +166,21 @@ void loop() {
       lock.unlock();
       fireTimer(timer);
       lock.lock();
-    } else if (timers.empty()) {
-      wake.wait(lock);
     } else {
-      wake.wait_until(lock, timers.begin()->first);
+#if defined(_WIN32)
+      DWORD ms = INFINITE;
+      if (!timers.empty()) {
+        auto until = std::chrono::ceil<std::chrono::milliseconds>(timers.begin()->first - Clock::now()).count();
+        ms = static_cast<DWORD>(std::min<long long>(std::max<long long>(until, 0), INFINITE - 1));
+      }
+      HANDLE event = wakeEvent();
+      lock.unlock();
+      MsgWaitForMultipleObjectsEx(1, &event, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+      lock.lock();
+#else
+      if (timers.empty()) wake.wait(lock);
+      else wake.wait_until(lock, timers.begin()->first);
+#endif
     }
   }
 }
@@ -156,7 +194,7 @@ void post(std::function<void()> task) {
     }
     tasks.push_back(std::move(task));
   }
-  wake.notify_one();
+  notify();
 }
 
 // Runs fn on the JS thread and waits for it; on the JS thread itself, runs it at once.
@@ -349,7 +387,7 @@ void installHost() {
       std::lock_guard<std::mutex> lock(mu);
       timers.emplace(due, Timer{client, number(a[1])});
     }
-    wake.notify_one();
+    notify();
     return jsi::Value::undefined();
   });
   hostFn(rt, host, "cancelAfter", [](jsi::Runtime &, const NSXDesktopHost &h, uint64_t client, const jsi::Value *a) {
@@ -417,6 +455,21 @@ void napiTurn(Fn &&fn, bool budget = true) {
 
 // Node-API's event loop is the JS thread's: a task is a turn there, and async work runs on a thread of its own
 // whose completion is a turn.
+#if defined(_WIN32)
+// The JS thread's window messages, in one turn: what they run reaches JavaScript through Node-API.
+void dispatchMessages() {
+  auto dispatch = [] {
+    MSG msg;
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+      TranslateMessage(&msg);
+      DispatchMessageW(&msg);
+    }
+  };
+  if (vm && vm->rt && vm->env) napiTurn(dispatch);
+  else dispatch();
+}
+#endif
+
 void napiPostTask(void *, void *data, void (*callback)(void *)) {
   post([data, callback] { napiTurn([&] { callback(data); }); });
 }

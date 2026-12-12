@@ -1,0 +1,191 @@
+diff --git a/runtime/src/napi_engine/delegate.rs b/runtime/src/napi_engine/delegate.rs
+index 793deeb..0919a6a 100644
+--- a/runtime/src/napi_engine/delegate.rs
++++ b/runtime/src/napi_engine/delegate.rs
+@@ -555,11 +555,7 @@ pub fn install_as_delegate(env: &Env) -> napi::Result<()> {
+         })?;
+     global.set_named_property("__nsAsDelegate", as_delegate_fn)?;
+ 
+-    let func_ctor: JsFunction = global.get_named_property("Function")?;
+-    let body = env.create_string(AS_DELEGATE_HELPER_JS)?;
+-    let installer_obj = func_ctor.new_instance(&[body])?;
+-    let installer: JsFunction = unsafe { JsFunction::from_raw(env.raw(), installer_obj.raw()) }?;
+-    installer.call_without_args(None)?;
++    crate::napi_engine::value::compile_function(env, &[], AS_DELEGATE_HELPER_JS)?.call_without_args(None)?;
+     Ok(())
+ }
+ 
+diff --git a/runtime/src/napi_engine/dotnet.rs b/runtime/src/napi_engine/dotnet.rs
+index 6cd6834..edc0f0c 100644
+--- a/runtime/src/napi_engine/dotnet.rs
++++ b/runtime/src/napi_engine/dotnet.rs
+@@ -1377,11 +1377,7 @@ pub fn install_dotnet(env: &Env) -> napi::Result<()> {
+ 
+     crate::dotnet::set_js_callback_dispatcher(napi_invoke_dotnet_js_callback);
+ 
+-    let func_ctor: JsFunction = global.get_named_property("Function")?;
+-    let body = env.create_string(DOTNET_HELPERS_JS)?;
+-    let installer_obj = func_ctor.new_instance(&[body])?;
+-    let installer: JsFunction = unsafe { JsFunction::from_raw(env.raw(), installer_obj.raw()) }?;
+-    installer.call_without_args(None)?;
++    crate::napi_engine::value::compile_function(env, &[], DOTNET_HELPERS_JS)?.call_without_args(None)?;
+     Ok(())
+ }
+ 
+diff --git a/runtime/src/napi_engine/interop.rs b/runtime/src/napi_engine/interop.rs
+index ef6275d..5d466d4 100644
+--- a/runtime/src/napi_engine/interop.rs
++++ b/runtime/src/napi_engine/interop.rs
+@@ -15,7 +15,7 @@ use windows::Storage::Streams::IBuffer;
+ use windows::Win32::System::WinRT::IBufferByteAccess;
+ 
+ use crate::napi_engine::value::{
+-    as_unknown, buffer_data, js_to_rust_string, ptr_from_external, try_get_external_handle,
++    as_unknown, buffer_data, compile_function, js_to_rust_string, ptr_from_external, try_get_external_handle,
+ };
+ 
+ /// A fresh UUID string, `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`, generated via `CoCreateGuid`.
+@@ -267,8 +267,7 @@ fn typed_value_cb(ctx: &CallContext, name: &str) -> napi::Result<JsUnknown> {
+ }
+ 
+ /// Install the `interop.*` surface: the `__ns*` natives + the `NSWinRT.interop` JS layer,
+-/// shared by the Node addon and every standalone engine. Idempotent. The JS is run via the
+-/// global `Function` ctor rather than `napi_run_script`, which not every engine shim provides.
++/// shared by the Node addon and every standalone engine. Idempotent.
+ pub fn install_interop(env: &Env) -> napi::Result<()> {
+     let mut global = env.get_global()?;
+ 
+@@ -348,18 +347,13 @@ pub fn install_interop(env: &Env) -> napi::Result<()> {
+     let subtle_fn = env.create_function_from_closure("__nsSubtle", crate::napi_engine::subtle::call)?;
+     global.set_named_property("__nsSubtle", subtle_fn)?;
+ 
+-    let func_ctor: JsFunction = global.get_named_property("Function")?;
+     let sources = [
+         INTEROP_HELPERS_JS,
+         include_str!("../js/events.js"),
+         include_str!("../js/crypto.js"),
+     ];
+     for source in sources {
+-        let body = env.create_string(source)?;
+-        let installer_obj = func_ctor.new_instance(&[body])?;
+-        let installer: JsFunction =
+-            unsafe { JsFunction::from_raw(env.raw(), installer_obj.raw()) }?;
+-        installer.call_without_args(None)?;
++        compile_function(env, &[], source)?.call_without_args(None)?;
+     }
+     Ok(())
+ }
+diff --git a/runtime/src/napi_engine/items_source.rs b/runtime/src/napi_engine/items_source.rs
+index 2224e4b..dac76d1 100644
+--- a/runtime/src/napi_engine/items_source.rs
++++ b/runtime/src/napi_engine/items_source.rs
+@@ -120,11 +120,7 @@ pub fn install_items_source(env: &Env) -> napi::Result<()> {
+         })?;
+     global.set_named_property("__nsResetItemsSource", reset_fn)?;
+ 
+-    let func_ctor: JsFunction = global.get_named_property("Function")?;
+-    let body = env.create_string(ITEMS_SOURCE_HELPERS_JS)?;
+-    let installer_obj = func_ctor.new_instance(&[body])?;
+-    let installer: JsFunction = unsafe { JsFunction::from_raw(env.raw(), installer_obj.raw()) }?;
+-    installer.call_without_args(None)?;
++    crate::napi_engine::value::compile_function(env, &[], ITEMS_SOURCE_HELPERS_JS)?.call_without_args(None)?;
+     Ok(())
+ }
+ 
+diff --git a/runtime/src/napi_engine/ns_hostobject.rs b/runtime/src/napi_engine/ns_hostobject.rs
+index 8a1367e..1c3bb48 100644
+--- a/runtime/src/napi_engine/ns_hostobject.rs
++++ b/runtime/src/napi_engine/ns_hostobject.rs
+@@ -616,9 +616,9 @@ pub fn build_host_instance(
+ }
+ 
+ /// Wrap the native ctor body in a source-compiled JS function (see call site for why). The
+-/// factory is built through the global `Function` constructor: `Function('native',
+-/// 'sharedProto', 'clsName', BODY)` yields a function that closes over nothing, takes the three
+-/// values as parameters, and returns the public constructor.
++/// factory is `Function('native', 'sharedProto', 'clsName', 'sealed', BODY)`
++/// (`value::compile_function`): a function that closes over nothing, takes the values as
++/// parameters, and returns the public constructor.
+ fn make_ctor_wrapper(
+     env: &Env,
+     impl_fn: &JsFunction,
+@@ -656,20 +656,7 @@ function Ctor() {
+ }
+ try { Object.defineProperty(Ctor, 'name', { value: clsName, configurable: true }); } catch (e) {}
+ return Ctor;"#;
+-    let global = env.get_global()?;
+-    let function_ctor_unknown: JsUnknown = global.get_named_property("Function")?;
+-    let function_ctor: JsFunction = unsafe { function_ctor_unknown.cast() };
+-    let factory_unknown = function_ctor.call(
+-        None,
+-        &[
+-            as_unknown(env, env.create_string("native")?),
+-            as_unknown(env, env.create_string("sharedProto")?),
+-            as_unknown(env, env.create_string("clsName")?),
+-            as_unknown(env, env.create_string("sealed")?),
+-            as_unknown(env, env.create_string(BODY)?),
+-        ],
+-    )?;
+-    let factory: JsFunction = unsafe { factory_unknown.cast() };
++    let factory = crate::napi_engine::value::compile_function(env, &["native", "sharedProto", "clsName", "sealed"], BODY)?;
+     let wrapper_unknown = factory.call(
+         None,
+         &[
+diff --git a/runtime/src/napi_engine/value.rs b/runtime/src/napi_engine/value.rs
+index 894f30a..c74c19d 100644
+--- a/runtime/src/napi_engine/value.rs
++++ b/runtime/src/napi_engine/value.rs
+@@ -388,6 +388,37 @@ pub(crate) fn clear_pending_exception(env: &Env) {
+     }
+ }
+ 
++/// `new Function(...params, body)`. An engine run with eval disabled (as an embedder may) refuses the
++/// `Function` constructor but not `napi_run_script`, the embedder's own entry point, which then compiles it
++/// instead. The constructor comes first: not every engine shim provides `napi_run_script`.
++pub(crate) fn compile_function(env: &Env, params: &[&str], body: &str) -> napi::Result<JsFunction> {
++    thread_local! {
++        static CONSTRUCTOR_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++    }
++    if !CONSTRUCTOR_REFUSED.with(|r| r.get()) {
++        let constructor: JsFunction = env.get_global()?.get_named_property("Function")?;
++        let mut args = Vec::with_capacity(params.len() + 1);
++        for param in params {
++            args.push(env.create_string(param)?);
++        }
++        args.push(env.create_string(body)?);
++        match constructor.new_instance(&args) {
++            Ok(f) => return Ok(unsafe { JsFunction::from_raw_unchecked(env.raw(), f.raw()) }),
++            Err(_) => {
++                clear_pending_exception(env);
++                CONSTRUCTOR_REFUSED.with(|r| r.set(true));
++            }
++        }
++    }
++    let source = env.create_string(&format!("(function anonymous({}\n) {{\n{}\n}})", params.join(","), body))?;
++    let mut result: sys::napi_value = std::ptr::null_mut();
++    let status = unsafe { sys::napi_run_script(env.raw(), source.raw(), &mut result) };
++    if status != sys::Status::napi_ok || result.is_null() {
++        return Err(napi::Error::new(napi::Status::from(status), "napi_run_script failed".to_owned()));
++    }
++    Ok(unsafe { JsFunction::from_raw_unchecked(env.raw(), result) })
++}
++
+ /// Throw a JS Error with `msg`.
+ pub fn throw_js_error(env: &Env, msg: &str) {
+     let cmsg = std::ffi::CString::new(msg).unwrap_or_default();
+diff --git a/runtime/src/napi_engine/win32.rs b/runtime/src/napi_engine/win32.rs
+index 6bbeef0..b99877e 100644
+--- a/runtime/src/napi_engine/win32.rs
++++ b/runtime/src/napi_engine/win32.rs
+@@ -701,10 +701,7 @@ pub fn install_win32(env: &Env) -> napi::Result<()> {
+         env.create_function_from_closure("__nsWin32Callback", callback)?,
+     )?;
+ 
+-    let func_ctor: JsFunction = global.get_named_property("Function")?;
+-    let installer_obj = func_ctor.new_instance(&[env.create_string(WIN32_JS)?])?;
+-    let installer: JsFunction = unsafe { JsFunction::from_raw(env.raw(), installer_obj.raw()) }?;
+-    installer.call_without_args(None)?;
++    crate::napi_engine::value::compile_function(env, &[], WIN32_JS)?.call_without_args(None)?;
+     Ok(())
+ }
+ 

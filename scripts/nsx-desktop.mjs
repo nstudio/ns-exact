@@ -24,7 +24,9 @@
 // script runs the app's `bun exact.mjs windows` (not with --no-build) and puts nsx.dll beside the executable in
 // dist-windows/ (EXACT_WINDOWS_OUTPUT). Nothing packages it into a release, so --release is refused here and the shim
 // refuses to compile for EXACT_UPDATE_TRUST=production.
-// Run it from a Visual Studio x64 developer prompt (cl.exe and link.exe on PATH).
+// Run it from a Visual Studio x64 developer prompt (cl.exe and link.exe on PATH). There nsx.dll also links
+// NativeScript's Windows runtime (desktop/windows, built by scripts/build-ns-windows.mjs), attached to the VM's
+// Node-API env before any module runs, so a module reaches Win32 and the Windows Runtime.
 //
 // --triple: the Exact host's target. On a Mac it is the Mac's (aarch64-apple-darwin), for the Linux host built for
 // the Mac and run headless, as Exact's own tests run it; the library is then a zipped xcframework. On Linux it is the
@@ -44,6 +46,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statS
 import { arch, homedir, platform } from 'node:os';
 import { basename, dirname, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { inputsDigest as nsWindowsInputs } from './build-ns-windows.mjs';
 
 const root = resolve(import.meta.dir, '..');
 const [verb, appArg, ...rest] = process.argv.slice(2);
@@ -114,6 +117,13 @@ if (!napiReceipt) throw new Error(`no Node-API library for ${triple} at ${napi}:
 if (napiReceipt.hermes?.engineDigest !== hermes.receipt.engine?.binaryDigest) throw new Error(`${napi} was built against another Hermes than the one Exact pins: ${rebuild}`);
 if (napiReceipt.sources !== napiDigest()) throw new Error(`${napi} was built from other hermes-napi/ sources: ${rebuild}`);
 if (!mac && !napiReceipt.link) throw new Error(`${napi} predates its receipt's link: ${rebuild}`);
+
+// NativeScript's Windows runtime for the triple, built from this checkout's desktop/windows, pin and patches.
+const nsWindows = windows ? resolve(homedir(), '.cache/ns-exact/ns-windows', triple, 'out') : null;
+const nsWindowsReceipt = nsWindows && existsSync(resolve(nsWindows, 'receipt.json')) ? readJson(resolve(nsWindows, 'receipt.json')) : null;
+if (windows && nsWindowsReceipt?.inputs !== nsWindowsInputs()) {
+  throw new Error(`${nsWindowsReceipt ? `${nsWindows} was built from other desktop/windows sources or patches` : `no NativeScript Windows runtime at ${nsWindows}`}: bun scripts/build-ns-windows.mjs`);
+}
 
 // NativeScript's Linux runtime for the triple, built from these desktop/linux/ sources and the pinned, patched
 // vendor/linux-runtime (scripts/build-linux-runtime.mjs --digest).
@@ -207,7 +217,7 @@ const library = await timed('library', () => {
   mkdirSync(dir, { recursive: true });
   const flags = ['-std=c++20', '-Os', '-fPIC', '-fexceptions', '-frtti', '-fvisibility=hidden', '-DNDEBUG', '-DNAPI_VERSION=10', '-w',
     `-I${resolve(hermes.dir, 'include')}`, `-I${resolve(napi, 'include')}`, `-I${resolve(root, 'desktop')}`];
-  const sources = ['nsx_desktop.cc', ...(probe ? ['probe.cc'] : []), ...(linuxRuntime ? ['linux.cc'] : [])].map((f) => resolve(root, 'desktop', f));
+  const sources = ['nsx_desktop.cc', ...(windows ? ['windows.cc'] : []), ...(probe ? ['probe.cc'] : []), ...(linuxRuntime ? ['linux.cc'] : [])].map((f) => resolve(root, 'desktop', f));
   const libs = ['libhermesvm_a.a', 'libjsi.a', 'libboost_context.a'].map((l) => resolve(hermes.dir, 'lib', l));
   // Off Apple, what links the VM into a shared library is the Node-API build's receipt `link` (build-hermes-napi.mjs).
   const { archives, system: systemLibs } = napiReceipt.link;
@@ -221,8 +231,9 @@ const library = await timed('library', () => {
       return o;
     });
     const file = resolve(dir, 'nsx.dll');
+    const runtime = resolve(nsWindows, nsWindowsReceipt.library.path);
     run('link', ['/nologo', '/DLL', `/OUT:${file}`, `/IMPLIB:${resolve(dir, 'nsx.lib')}`, ...objects, `/WHOLEARCHIVE:${napiLib}`,
-      ...archives, ...systemLibs.map((l) => `${l}.lib`), '/OPT:REF', '/OPT:ICF']);
+      ...archives, runtime, ...systemLibs.map((l) => `${l}.lib`), ...nsWindowsReceipt.link.system, '/OPT:REF', '/OPT:ICF']);
     return { file, binary: file };
   }
   if (mac) {

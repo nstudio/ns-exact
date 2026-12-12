@@ -13,6 +13,8 @@
 //   announced topic asking the watching answer again; a package reached through the same shim.
 // - On Linux, where the library carries NativeScript's Linux runtime (desktop/linux/), modules/linux/native.ts calls
 //   libc, GLib and GIO by name, and a GIO async read and a GLib thread's callback are answered on the JS thread.
+// - On Windows, modules/windows/native.ts also calls Win32 and the Windows Runtime through NativeScript's Windows
+//   runtime: names and versions read both ways, on the JS thread, and an async WinRT operation settled there.
 //
 // usage: bun desktop/test/run.mjs [<dir>] [--target linux|windows]   (a directory a run made is reused, its app built again)
 import { spawnSync } from 'node:child_process';
@@ -54,7 +56,7 @@ const check = (name, ok, detail) => {
 };
 check('the build carries the library beside the executable', ['nsx.framework/Versions/A/nsx', 'libnsx.so', 'nsx.dll'].some((f) => existsSync(join(binary ?? '', '..', f))), binary);
 
-const STEPS = ['probe', 'count', 'spin', 'work', 'bump', 'tick', 'package',
+const STEPS = ['probe', 'count', 'spin', 'work', 'bump', 'tick', 'package', ...(target === 'windows' ? ['windows', 'winrt'] : []),
   ...(target === 'linux' && process.platform === 'linux' ? ['linux', 'glib'] : [])];
 const ops = ['clock settle', 'tree', ...STEPS.flatMap((id) => [`tap ${id}`, 'clock settle', 'tree']),
   'clock until state resources.counter.text == "count 2" within 3000', 'tree'];
@@ -78,6 +80,18 @@ check('a later settled from a worker thread through a Node-API thread-safe funct
 check('an announced topic asked the watching answer again (changes())', text(out.at(-1), 'counter') === 'count 2', text(out.at(-1), 'counter'));
 check('a package\'s Linux implementation answered through the same shim, on the same JS thread',
   pkg?.echoed === 'from app.ts' && pkg?.jsThread === probe?.jsThread, answers.package);
+const win = parsed(answers.windows), winrt = parsed(answers.winrt);
+if (target === 'windows') {
+  check('NativeScript\'s Windows runtime attached before the module ran, in a VM that refuses eval',
+    win?.globals?.Windows !== 'undefined' && win?.globals?.win32 === 'function' && win?.globals?.toPromise === 'function' && win?.evalRefused === true,
+    JSON.stringify({ globals: win?.globals, evalRefused: win?.evalRefused }));
+  check('Win32 through NSWinRT.win32 answered on the library\'s JS thread',
+    win?.win32?.thread === probe?.jsThread && win?.win32?.computerName?.length > 0 && win?.win32?.tick > 0, answers.windows);
+  check('the Windows Runtime answered: a desktop, at the version RtlGetVersion reports',
+    win?.winrt?.family === 'Windows.Desktop' && win?.winrt?.version?.startsWith(`${win?.win32?.version}.`) && win?.winrt?.friendlyName?.length > 0, answers.windows);
+  check('an async WinRT operation completed elsewhere settled on the JS thread through its message queue',
+    winrt?.path?.toLowerCase() === winrt?.asked?.toLowerCase() && winrt?.shim?.replyThread === probe?.jsThread, answers.winrt);
+}
 const linux = parsed(answers.linux), glib = parsed(answers.glib);
 if (target === 'linux' && process.platform === 'linux') {
   check('NativeScript\'s Linux runtime attached before the module ran, defining the globals the bundle names',
@@ -89,7 +103,9 @@ if (target === 'linux' && process.platform === 'linux') {
     glib?.read?.read === `async from ${linux?.pid}` && glib?.read?.thread === probe?.jsThread && glib?.calledBackOn === probe?.jsThread,
     answers.glib);
 }
-console.log(JSON.stringify({ timings, probeMs: probe?.shim?.ms, countMs: count?.shim?.ms, workMs: work?.shim?.ms,
+const started = probe?.shim?.logs?.find((l) => l.startsWith('NativeScript start: vm'));
+console.log(JSON.stringify({ timings, probeMs: probe?.shim?.ms, countMs: count?.shim?.ms, workMs: work?.shim?.ms, started,
+  ...(target === 'windows' ? { windowsAttachMs: win?.attach, windowsMs: win?.ms, windowsCallMs: win?.shim?.ms, winrtMs: winrt?.ms } : {}),
   ...(linux?.runtime ? { linuxCallMs: linux.shim?.ms, glibMs: glib?.shim?.ms, glibReadMs: glib?.readMs,
     linux: { firstCallMs: linux.firstCallMs, secondCallMs: linux.secondCallMs, ...linux.runtime } } : {}) }));
 process.exit(failed ? 1 : 0);
