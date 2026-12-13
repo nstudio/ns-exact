@@ -182,6 +182,11 @@ async function bundle() {
     "import { __register } from 'nativescript-exact';",
     ...modules.map((m, i) => m.name === 'app' ? `import ${JSON.stringify(m.file)};` : `import p${i} from ${JSON.stringify(m.file)};\n__register(${JSON.stringify(m.name)}, p${i});`),
   ].join('\n') + '\n');
+  // Bun's output names each source relative to the working directory, and the bytecode's source hash covers those
+  // names, so the bundle is built from the checkout's root wherever nsx runs: an APK's embedded bytecode and the
+  // same sources compiled later for the development server are then the same bytes.
+  const cwd = process.cwd();
+  process.chdir(root);
   const built = await Bun.build({
     entrypoints: [entry],
     target: 'browser',
@@ -190,7 +195,7 @@ async function bundle() {
     plugins: [{ name: 'nsx-android', setup(b) {
       b.onResolve({ filter: /^nativescript-exact$/ }, () => ({ path: runtime }));
     } }],
-  });
+  }).finally(() => process.chdir(cwd));
   if (!built.success) { for (const log of built.logs) console.error(String(log)); throw new Error('bundle failed'); }
   const js = resolve(gen, 'native.bundle.js'), hbc = resolve(gen, 'native.hbc');
   writeFileSync(js, await built.outputs[0].text());
