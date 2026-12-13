@@ -144,11 +144,6 @@ if (!modules.length) throw new Error(`${app} has no modules/{${platformDirs}}/na
 // The declarations a module is checked against: those of the runtime the library carries, generated with it from
 // the headers of the machine that builds it (the metadata the library embeds and the typings are one generator run),
 // so a check runs where the library is built. The Mac-hosted library carries no runtime, and none is checked there.
-// The fixed copy goes to .gen/types, named for its inputs; bump TYPINGS_FIXES when the fixes change. The generator
-// writes parameters named with reserved words (`in`, `delete`), which TypeScript cannot parse. Its Linux typings also
-// type two things otherwise than the Linux runtime marshals them: a C array field, which reads as a JavaScript array,
-// as `interop.Reference<T>`; and a struct pointer parameter, which also takes the struct, as only a pointer or buffer.
-const TYPINGS_FIXES = '2';
 const typingsSource = windows ? resolve(homedir(), '.cache/ns-exact/ns-windows', triple, 'out/typings')
   : resolve(homedir(), '.cache/ns-exact/linux-runtime', triple, 'out/typings');
 function desktopTypings() {
@@ -156,28 +151,7 @@ function desktopTypings() {
   if (!files.length) {
     throw new Error(`no ${target} typings at ${typingsSource}: ${windows ? 'bun scripts/build-ns-windows.mjs' : 'bun scripts/build-linux-runtime.mjs'} generates them with the runtime`);
   }
-  const hash = createHash('sha256').update(`${TYPINGS_FIXES}\0`);
-  for (const f of files) hash.update(`${f}\0${sha256(readFileSync(resolve(typingsSource, f)))}\0`);
-  const dir = resolve(root, '.gen/types', `${target}-${triple}-${hash.digest('hex').slice(0, 16)}`);
-  if (!existsSync(dir)) {
-    const reserved = 'break|case|catch|class|const|continue|debugger|default|delete|do|else|enum|export|extends|false|finally|for|function|if|import|in|instanceof|new|null|return|super|switch|throw|true|try|typeof|var|void|while|with';
-    const param = new RegExp(`([(,] ?)(${reserved})(\\??: )`, 'g');
-    const staging = `${dir}.${process.pid}.tmp`;
-    rmSync(staging, { recursive: true, force: true });
-    mkdirSync(staging, { recursive: true });
-    const texts = files.map((f) => readFileSync(resolve(typingsSource, f), 'utf8').replace(param, '$1$2_$3'));
-    if (!windows) {
-      const structs = new Set(texts.flatMap((t) => [...t.matchAll(/^declare var ([\w$]+): interop\.StructType</gm)].map((m) => m[1])));
-      texts.forEach((t, i) => {
-        texts[i] = t.replace(/^(\t[\w$]+\??: )interop\.Reference<([^<>]+)>;$/gm, '$1$2[];')
-          .replace(/interop\.Reference<([\w$]+)> \| ArrayBufferLike \| ArrayBufferView/g, (all, name) => (structs.has(name) ? `${all} | ${name}` : all));
-      });
-    }
-    files.forEach((f, i) => writeFileSync(resolve(staging, f), texts[i]));
-    rmSync(dir, { recursive: true, force: true });
-    renameSync(staging, dir);
-  }
-  return files.map((f) => resolve(dir, f));
+  return files.map((f) => resolve(typingsSource, f));
 }
 
 // What TypeScript says, in the shape of `contract build --json` (nsx.mjs check).

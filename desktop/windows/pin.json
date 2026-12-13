@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/NativeScript/windows.git",
-  "commit": "921f0f64a98cc53f75023d71ee91233c944964cf",
+  "commit": "e7c234e3139776983cd3e6406b4e3c1ada3071de",
   "paths": ["/Cargo.toml", "/LICENSE", "/runtime/", "/metadata/", "/metadata-filter/", "/runtime-binding-gen/", "/packages/common/", "/packages/vendor/napi-sys/", "/packages/windows-hermes/Cargo.lock", "/typings-generator/Cargo.toml", "/typings-generator/src/", "/typings/"],
-  "patches": ["ns-windows-compile-without-eval.patch", "ns-windows-chain-crash-filter.patch", "ns-windows-precompiled-functions.patch"]
+  "patches": ["ns-windows-precompiled-functions.patch"]
 }
