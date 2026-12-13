@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // Builds NativeScript's Linux runtime for the nsx library (desktop/linux/), on Linux, for this machine's triple:
-//   - the metadata generator from vendor/linux-runtime (scripts/setup.sh pins it and applies
-//     patches/linux-runtime-*.patch), against the distribution's LLVM 17 (llvm-17-dev, libclang-17-dev, lld,
-//     libzstd-dev, libncurses-dev) in place of the LLVM build of its own that build_llvm.sh makes;
+//   - the metadata generator from vendor/linux-runtime (scripts/setup.sh pins it, unpatched), against the
+//     distribution's LLVM 17 (llvm-17-dev, libclang-17-dev, lld, libzstd-dev, libncurses-dev) in place of the LLVM
+//     build of its own that build_llvm.sh makes;
 //   - metadata for libc and GLib (GLib, GObject, GIO) from this machine's headers, and their typings;
 //   - desktop/linux/ as a static library, which scripts/nsx-desktop.mjs links into libnsx.so with the metadata: all
 //     of it in a development build, and in a release only what the bundle names, filtered with linux-runtime's
@@ -25,7 +25,6 @@ const args = process.argv.slice(2);
 const option = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
 const vendor = resolve(root, 'vendor/linux-runtime');
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
-const PATCHES = ['linux-runtime-lazy-globals', 'linux-runtime-embed'];
 
 const pinned = (name) => {
   const pin = readFileSync(resolve(root, 'scripts/setup.sh'), 'utf8').match(new RegExp(`^${name}=([0-9a-f]{40})$`, 'm'))?.[1];
@@ -33,13 +32,13 @@ const pinned = (name) => {
   return pin;
 };
 
-// The pins scripts/setup.sh checks out (linux-runtime, and the runtimes the analyzer comes from), desktop/linux/ but
-// its typings, and the patches: a receipt from other inputs is refused.
+// The pins scripts/setup.sh checks out (linux-runtime, and the runtimes the analyzer comes from) and desktop/linux/
+// but its typings: a receipt from other inputs is refused.
 export function linuxDigest() {
   const hash = createHash('sha256').update(`${pinned('LINUX_RUNTIME_COMMIT')}\0${pinned('RUNTIMES_COMMIT')}\0`);
   const dir = resolve(root, 'desktop/linux');
   const files = readdirSync(dir, { recursive: true }).map(String).filter((f) => !/(^|[\\/])(target|\.DS_Store)([\\/]|$)|\.d\.ts$/.test(f)).sort();
-  for (const f of [...files.map((f) => resolve(dir, f)), resolve(root, 'desktop/linux.cc'), ...PATCHES.map((p) => resolve(root, `patches/${p}.patch`))]) {
+  for (const f of [...files.map((f) => resolve(dir, f)), resolve(root, 'desktop/linux.cc')]) {
     if (statSync(f).isFile()) hash.update(`${relative(root, f)}\0${sha256(readFileSync(f))}\0`);
   }
   return hash.digest('hex');
@@ -63,10 +62,8 @@ if (import.meta.main) {
 
   const pin = pinned('LINUX_RUNTIME_COMMIT');
   if (run('git', ['-C', vendor, 'rev-parse', 'HEAD']).stdout.trim() !== pin) throw new Error(`vendor/linux-runtime is not at ${pin}: scripts/setup.sh`);
-  for (const p of PATCHES) {
-    if (spawnSync('git', ['-C', vendor, 'apply', '--reverse', '--check', resolve(root, `patches/${p}.patch`)]).status !== 0) {
-      throw new Error(`vendor/linux-runtime lacks patches/${p}.patch: scripts/setup.sh`);
-    }
+  if (run('git', ['-C', vendor, 'status', '--porcelain', '--untracked-files=no']).stdout.trim()) {
+    throw new Error('vendor/linux-runtime has changes to tracked files, so a receipt would not describe the pin: scripts/setup.sh');
   }
 
   const cache = resolve(homedir(), '.cache/ns-exact/linux-runtime', triple);

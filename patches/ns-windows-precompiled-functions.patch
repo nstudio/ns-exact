@@ -1,5 +1,5 @@
 diff --git a/runtime/src/napi_engine/value.rs b/runtime/src/napi_engine/value.rs
-index c74c19d..6a7bb8e 100644
+index 74299f8..f0a6cc4 100644
 --- a/runtime/src/napi_engine/value.rs
 +++ b/runtime/src/napi_engine/value.rs
 @@ -388,6 +388,18 @@ pub(crate) fn clear_pending_exception(env: &Env) {
@@ -20,7 +20,7 @@ index c74c19d..6a7bb8e 100644
 +
  /// `new Function(...params, body)`. An engine run with eval disabled (as an embedder may) refuses the
  /// `Function` constructor but not `napi_run_script`, the embedder's own entry point, which then compiles it
- /// instead. The constructor comes first: not every engine shim provides `napi_run_script`.
+ /// instead. The constructor comes first, so where eval is allowed nothing changes.
 @@ -395,6 +407,12 @@ pub(crate) fn compile_function(env: &Env, params: &[&str], body: &str) -> napi::
      thread_local! {
          static CONSTRUCTOR_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
