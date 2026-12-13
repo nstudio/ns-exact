@@ -5,7 +5,7 @@ fastest way to reach the long tail of platform APIs that Exact's roughly 60 pack
 
 ## Where it stands
 
-Pinned to Exact `9f23fa53` and its Hermes (`hermes-vanilla-d412d3bd8512-v7`, bytecode 99). On every platform the
+Pinned to Exact `c8ae884` and its Hermes (`hermes-vanilla-d412d3bd8512-v7`, bytecode 99). On every platform the
 module brings its own copy of that Hermes, and Exact takes no patches.
 
 | Platform | State | Details |
@@ -87,7 +87,7 @@ module brings its own copy of that Hermes, and Exact takes no patches.
 - **Platform files, the demo and the case:** `native.ios.ts` and `native.macos.ts` with shared imports, each checked
   against its own SDK; `js --watch` for the simulator and the Mac; `apps/atlas` on iPhone and Mac; the checker names
   the SDK's nearest member; a release build refuses a metadata filter turned off by dynamic global access.
-- **Exact `9f23fa53` and the module's own Hermes on Apple:** a production Exact executable exports no Hermes, so the
+- **Exact `c8ae884` and the module's own Hermes on Apple:** a production Exact executable exports no Hermes, so the
   module links its own copy of the pinned build (lean in a release, full in development), hidden behind `nsx_*`, with
   `-Xlinker -dead_strip`. About 1.5 MB in a release (`docs/shared-hermes.md`).
 - **Android** (`docs/android.md`): `org.nativescript.exact:runtime` (`0.1.0-dev.8`), NativeScript's JSI runtime and
@@ -99,31 +99,28 @@ module brings its own copy of that Hermes, and Exact takes no patches.
   Windows x64, with no Hermes patch.
 - **Linux** (`docs/desktop.md`): `libnsx.so` with triniwiz/linux-runtime attached; libc, GLib and GIO by name, GIO
   async and GLib-thread callbacks on the JS thread; release metadata filtered to the bundle; timers; the checker;
-  reload by file and URL; `nsx_eval`. The seam test passes 22 checks on WSL2 Ubuntu 24.04, 18 with `--release`. Both
-  linux-runtime patches are merged upstream (#47, #48).
+  reload by file and URL; `nsx_eval`. The seam test passes 22 checks on WSL2 Ubuntu 24.04, 18 with `--release`.
+  linux-runtime is pinned at `a7fe653` with no patch (#47, #48, #49).
 - **Windows** (`docs/desktop.md`): `nsx.dll` with NativeScript/windows attached; Win32 through `NSWinRT.win32`,
   the Windows Runtime, awaited WinRT operations; the runtime's JavaScript from bytecode (attach 28 to 1.9 ms); the
   crash filter chained; timers; the checker; reload; `nsx_eval`. The seam test passes 24 checks on Windows 11 x64.
-  Two of the three patches are merged upstream (NativeScript/windows#89, #90).
+  NativeScript/windows is pinned at `e7c234e` (#89, #90) with one patch, `ns-windows-precompiled-functions`.
 - **Development players for ns-edge:** development bytecode and eval on every platform, the shim's `--companion`,
   and one compiler kit per kind of machine (darwin-arm64, linux-x64, win32-x64, `docs/dev-loop.md`).
 
 ## Open
 
-- **Re-run a physical iPhone on this pin.** The iPhone numbers above predate Exact `9f23fa53` and the module's own
-  Hermes. Needs a paired iPhone with a development team.
+- **Re-run a physical iPhone on this pin.** The iPhone numbers above predate Exact `9f23fa53`, the first pin with the
+  module's own Hermes. Needs a paired iPhone with a development team.
 - **The Android AAR on Maven Central** (`org.nativescript.exact:runtime`, published by the owner), which retires
   `scripts/maven-dev.mjs` and lets an APK build without this checkout. Then x86_64 Android (the AAR and its Hermes
   built for it) and hatches and development diagnostics on Android.
 - **Windows releases** wait for Exact to link a package's `native.library` on Windows (its `libraryFor` refuses
-  it); an upstream issue for the owner to file. Exact's Windows host also reads a development plan URL only at
-  launch, so Contract and `app.ts` changes relaunch there; following the plan in place needs that host to poll, as
-  the Linux host does.
+  it); expo/exact#4234 is open.
 - **aarch64 Linux and Windows arm64:** untested. `scripts/build-hermes-napi.mjs` already takes
   `aarch64-unknown-linux-gnu`.
-- **Move the runtime pins:** linux-runtime and NativeScript/windows now carry four of the patches upstream; moving the
-  pins retires them. Offer `ns-windows-precompiled-functions` and the NativeScript/runtimes patches (Apple's lean
-  globals and `.extend()` typings, the metadata filter, Android's three host patches) upstream.
+- **Offer the remaining patches upstream:** `ns-windows-precompiled-functions` and the NativeScript/runtimes patches
+  (Apple's lean globals and `.extend()` typings, the metadata filter, Android's three host patches).
 - **Linux reach:** more SDK modules (D-Bus is in GIO; libnotify, libsecret) behind a flag; a package reached from
   Contract by name, which needs a Rust adapter per package forwarding to the library. Exact's Hermes bundles built
   `-fPIC` would retire the recompiled ICU `putil` and the system `libtinfo`.

@@ -9,7 +9,7 @@ package, is a TypeScript file run by [NativeScript](https://nativescript.org) on
 Exact pins, so one `hermesc` serves both (`docs/shared-hermes.md`).
 
 > Experimental. Not an official Exact or NativeScript release. Pinned to Exact
-> [`9f23fa53`](https://github.com/expo/exact/commit/9f23fa5326898560f79152b344b2b4a7319a9878) and its Hermes,
+> [`c8ae8846`](https://github.com/expo/exact/commit/c8ae88468c01f097665d6581bb60ee31a516d579) and its Hermes,
 > `hermes-vanilla-d412d3bd8512-v7` from [expo/ibex2](https://github.com/expo/ibex2) (bytecode version 99).
 
 ## Platforms
@@ -131,13 +131,9 @@ none.
 | `ns-objc-extend-types` | NativeScript/runtimes, Apple | `.extend()` typings keep the added methods | Not offered |
 | `ns-runtimes-metadata-filter` | NativeScript/runtimes `3549e19` metadata generator | Filters a release's metadata to what the bundle names, keeping the categories of the classes it keeps | Not offered |
 | `ns-android-host-signals`, `-microtasks`, `-exits` | NativeScript/runtimes, Android | A guest runtime leaves crash signals to the app, drains its own microtasks, never exits the process | Not offered |
-| `linux-runtime-lazy-globals` | triniwiz/linux-runtime `85cb623` | C names as lazy accessor globals, since this Hermes refuses a Proxy in the global's prototype chain | Merged, triniwiz/linux-runtime#47 |
-| `linux-runtime-embed` | triniwiz/linux-runtime | An entry point for a host that embeds the engine | Merged, triniwiz/linux-runtime#48 |
-| `ns-windows-compile-without-eval` | NativeScript/windows `921f0f6` | Helpers compiled with `napi_run_script`, since eval is off | Merged, NativeScript/windows#89 |
-| `ns-windows-chain-crash-filter` | NativeScript/windows | The crash filter calls the one it replaced first | Merged, NativeScript/windows#90 |
-| `ns-windows-precompiled-functions` | NativeScript/windows | The runtime's JavaScript from build-time bytecode | Not offered |
+| `ns-windows-precompiled-functions` | NativeScript/windows `e7c234e` | The runtime's JavaScript from build-time bytecode | Not offered |
 
-The linux-runtime and windows pins predate the merges; moving them retires those four patches.
+triniwiz/linux-runtime is pinned at `a7fe653` with no patch: what this needs of it is merged there (#47, #48, #49).
 
 ## Why
 
@@ -200,6 +196,5 @@ What is open: `docs/next-steps.md`.
 
 [MIT](LICENSE), except `hermes-napi/`, Meta's and Node.js's code under their own MIT notices, and `patches/`, which
 modify Apache-2.0 [NativeScript runtimes](https://github.com/NativeScript/runtimes) sources and are
-[Apache-2.0](LICENSE-APACHE); `patches/linux-runtime-*` and `patches/ns-windows-*` modify MIT
-[triniwiz/linux-runtime](https://github.com/triniwiz/linux-runtime) and
+[Apache-2.0](LICENSE-APACHE); `patches/ns-windows-*` modify MIT
 [NativeScript/windows](https://github.com/NativeScript/windows) sources and are MIT.
