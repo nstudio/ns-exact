@@ -5,8 +5,8 @@
 //   bun scripts/build-ns-windows.mjs
 //
 // - vendor/ns-windows: NativeScript/windows at the commit desktop/windows/pin.json names, only the paths the runtime
-//   builds from, with pin.json's patches (patches/) applied in order, once: a change to the list or to a patch puts
-//   the checkout back at the pin and applies them all again.
+//   builds from, with pin.json's patches (patches/) applied in order, once: a change to the pin, the list or a patch
+//   puts the checkout back at the pin and applies them all again.
 // - desktop/windows/Cargo.lock pins the crates; with none, the first build writes it, starting from the lock file of
 //   NativeScript's own Hermes package (packages/windows-hermes), the same runtime on another Hermes.
 // - The runtime's own JavaScript is compiled ahead of time with the hermesc Exact pins (as nsx-desktop.mjs finds it)
@@ -212,8 +212,12 @@ async function build() {
     git('fetch', '-q', '--depth', '1', '--filter=blob:none', pin.repository, pin.commit);
     git('-c', 'advice.detachedHead=false', 'checkout', '-q', 'FETCH_HEAD');
   }
-  const head = git('rev-parse', 'HEAD');
-  if (head !== pin.commit) throw new Error(`vendor/ns-windows is at ${head}, not ${pin.commit}: remove it to fetch the pin`);
+  if (git('rev-parse', 'HEAD') !== pin.commit) {
+    step(`moving vendor/ns-windows to ${pin.commit.slice(0, 12)}`);
+    git('fetch', '-q', '--depth', '1', '--filter=blob:none', pin.repository, pin.commit);
+    git('-c', 'advice.detachedHead=false', 'checkout', '-q', '--force', 'FETCH_HEAD');
+    rmSync(resolve(vendor, '.git', 'nsx-patches'), { force: true });
+  }
   patchVendor(pin);
 
   step('compiling the runtime\'s JavaScript with the pinned hermesc');
